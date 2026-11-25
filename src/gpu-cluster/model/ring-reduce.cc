@@ -11,8 +11,7 @@
  *   forward byte i of the partial sum only after receiving byte i from
  *   upstream (its own contribution is local), so its forward progress is
  *   gated on its received bytes.
- * - Forwarding is quantized to m_pipeChunkSize = clamp(D/(32*(N-1)), 64 KiB,
- *   8 MiB): pipeline-fill error <= ~(N-2)*chunk/D, bounded event count.
+ * - Each rank waits for the forwarding quantum resolved by RootedRingChunkBytes.
  *   Sub-chunk tails are held until the flow end.
  * - Progress is byte-counted per GPU; packet order never matters.
  * - Completion: the root has received D from its ring successor.
@@ -37,8 +36,6 @@ NS_OBJECT_ENSURE_REGISTERED(RingReduce);
 namespace
 {
 constexpr uint16_t NO_RANK = 0xFFFF;
-constexpr uint64_t PIPE_CHUNK_MIN = 64ULL * 1024;
-constexpr uint64_t PIPE_CHUNK_MAX = 8ULL * 1024 * 1024;
 } // namespace
 
 TypeId
@@ -111,9 +108,7 @@ RingReduce::Initialize(uint16_t numGpus, uint64_t dataSize,
         m_chunkSize = dataSize;
     }
 
-    uint64_t hops = (numGpus > 1) ? static_cast<uint64_t>(numGpus - 1) : 1;
-    m_pipeChunkSize = std::clamp<uint64_t>(dataSize / (32ULL * hops),
-                                           PIPE_CHUNK_MIN, PIPE_CHUNK_MAX);
+    m_pipeChunkSize = RootedRingChunkBytes(dataSize, numGpus, m_pipelineChunksPerHop);
 
     m_recvBytes.assign(numGpus, 0);
     m_fwdBytes.assign(numGpus, 0);

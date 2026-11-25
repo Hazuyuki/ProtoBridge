@@ -17,6 +17,7 @@
 #include "collective-injector.h"
 #include "fabric-endpoint.h"
 #include "fabric-header.h"
+#include "rooted-ring-pipeline.h"
 
 #include <vector>
 #include <functional>
@@ -50,6 +51,9 @@ public:
     std::optional<uint64_t> GetStartupDelayNs() const override { return m_startupDelayNs; }
 
     void SetRootRank(uint16_t rootRank);
+    /// Select the forwarding granularity before Initialize resolves the payload and ring size.
+    void SetPipelineChunksPerHop(uint32_t count) { m_pipelineChunksPerHop = count; }
+    uint64_t GetPipelineChunkBytes() const { return m_pipeChunkSize; }
 
     BroadcastState GetState() const { return m_state; }
 
@@ -63,6 +67,7 @@ private:
     void Complete();
 
     uint16_t m_numGpus;
+    uint32_t m_pipelineChunksPerHop{DEFAULT_ROOTED_RING_CHUNKS_PER_HOP};
     uint64_t m_dataSize;
     uint64_t m_chunkSize;      // D/N, protocol-threshold selection only
     uint64_t m_pipeChunkSize;  // pipeline forwarding quantum

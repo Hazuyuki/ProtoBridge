@@ -363,6 +363,7 @@ main(int argc, char* argv[])
     uint32_t p2pChannelsPerPeer = 0;
     std::string ringProgress = "chunk";
     uint64_t ringBufferBytes = 4 * 1024 * 1024;
+    uint32_t rootedRingChunksPerHop = DEFAULT_ROOTED_RING_CHUNKS_PER_HOP;
     uint32_t ringElementBytes = 1;
     double protocolWireEfficiency = 1.0;
     // So (inter-node) RoCE wire efficiency: -1 means "leave the model default
@@ -690,6 +691,8 @@ main(int argc, char* argv[])
     cmd.AddValue("p2pChannelsPerPeer", "Local NCCL communicator channel limit for the P2P LL cutoff (0=one-channel fallback)", p2pChannelsPerPeer);
     cmd.AddValue("ringProgress", "Ring AllReduce progress: chunk (legacy), slice (single-host NCCL SIMPLE), auto", ringProgress);
     cmd.AddValue("ringBufferBytes", "NCCL SIMPLE buffer bytes for slice progress (default 4 MiB)", ringBufferBytes);
+    cmd.AddValue("rootedRingChunksPerHop", "Divisor K in the Broadcast/Reduce forwarding quantum dataSize/(ringHops*K)",
+                 rootedRingChunksPerHop);
     cmd.AddValue("ringElementBytes", "Packed element bytes for SIMPLE slice alignment: 1/2/4/8/16", ringElementBytes);
     cmd.AddValue("useTransactionModel",
                  "Use event-driven protocol transactions for supported collectives",
@@ -866,6 +869,7 @@ main(int argc, char* argv[])
         applyS(protocolModelType, "protocolModel");
         applyU32(forceProtocol, "forceProtocol");
         applyU32(p2pChannelsPerPeer, "p2pChannelsPerPeer");
+        applyU32(rootedRingChunksPerHop, "rootedRingChunksPerHop");
         applyU64(startupLLNs, "StartupDelayLL");
         applyU64(startupLL128Ns, "StartupDelayLL128");
         applyU64(startupSIMPLENs, "StartupDelaySIMPLE");
@@ -960,6 +964,7 @@ main(int argc, char* argv[])
 
     Config::SetDefault("ns3::RingAllReduce::UseTransactionModel",
                        BooleanValue(useTransactionModel));
+    NS_ABORT_MSG_IF(rootedRingChunksPerHop == 0, "rootedRingChunksPerHop must be positive");
     Config::SetDefault("ns3::RingAllReduce::ProgressMode", StringValue(ringProgress));
     Config::SetDefault("ns3::RingAllReduce::SimpleBufferBytes", UintegerValue(ringBufferBytes));
     Config::SetDefault("ns3::RingAllReduce::ElementBytes", UintegerValue(ringElementBytes));
@@ -2150,6 +2155,7 @@ main(int argc, char* argv[])
 
     std::shared_ptr<std::ofstream> ringSliceTrace;
     Ptr<CollectiveInjector> injector;
+    std::optional<uint64_t> rootedRingChunkBytes;
     Ptr<RdmaOperationTraffic> rdmaTraffic;
     ProtocolConfigRunner configRunner;  // used only in config mode
     // Resolve "auto" for the single-shot path (trace path resolves per-phase
@@ -2974,7 +2980,9 @@ main(int argc, char* argv[])
     else if (collective == "broadcast")
     {
         Ptr<RingBroadcast> bc = CreateObject<RingBroadcast>();
+        bc->SetPipelineChunksPerHop(rootedRingChunksPerHop);
         bc->Initialize(numGpus, dataSize, endpoints);
+        rootedRingChunkBytes = bc->GetPipelineChunkBytes();
         bc->SetCompletionCallback(MakeCallback(&OnCollectiveComplete));
         if (startupDelayNs > 0)
         {
@@ -2987,7 +2995,9 @@ main(int argc, char* argv[])
     else if (collective == "reduce")
     {
         Ptr<RingReduce> rd = CreateObject<RingReduce>();
+        rd->SetPipelineChunksPerHop(rootedRingChunksPerHop);
         rd->Initialize(numGpus, dataSize, endpoints);
+        rootedRingChunkBytes = rd->GetPipelineChunkBytes();
         rd->SetCompletionCallback(MakeCallback(&OnCollectiveComplete));
         if (startupDelayNs > 0)
         {
@@ -3427,6 +3437,12 @@ main(int argc, char* argv[])
     std::cout << "planChannels=" << channels << std::endl;
     std::cout << "channelModel=" << channelModel << std::endl;
     std::cout << "planThreadsPerChannel=-1" << std::endl;
+    if (rootedRingChunkBytes)
+    {
+        std::cout << "rootedRingChunksPerHop=" << rootedRingChunksPerHop << std::endl;
+        std::cout << "planChunkBytes=" << *rootedRingChunkBytes << std::endl;
+        std::cout << "planChunkModel=rooted_ring_pipeline" << std::endl;
+    }
     if (injector)
     {
         const auto startup = injector->GetStartupDelayNs();

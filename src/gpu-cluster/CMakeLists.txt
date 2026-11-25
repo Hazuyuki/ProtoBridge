@@ -122,6 +122,7 @@ build_lib(
     model/nccl-local-tree.h
     model/ring-allgather.h
     model/ring-reducescatter.h
+    model/rooted-ring-pipeline.h
     model/ring-broadcast.h
     model/ring-reduce.h
     model/alltoall-injector.h
