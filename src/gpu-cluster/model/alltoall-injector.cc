@@ -190,6 +190,17 @@ AlltoAllInjector::Initialize(uint16_t numGpus, uint64_t dataSize,
     }
     else
     {
+        if (m_mcclGroupedP2p)
+        {
+            NS_ABORT_MSG_IF(m_chunkRemainder, "MCCL AllToAll requires equal peer counts");
+            // initTransportsRank in MACA 3.9.0.29 fills the single-host
+            // send order as (localRank+i)%N and the receive order as
+            // (localRank-i+N)%N. The self copy creates no fabric traffic.
+            for (uint16_t delta = 1; delta < numGpus; ++delta)
+            {
+                m_p2pPeerDeltas.push_back(delta);
+            }
+        }
         m_protocolId = m_remainderProtocolId = protoModel->GetProtocolId(m_chunkSize);
         if (m_startupDelayNs == 0)
         {

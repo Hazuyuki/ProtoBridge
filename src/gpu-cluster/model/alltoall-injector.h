@@ -60,6 +60,8 @@ public:
     void SetTwoDimensionalRouting(uint32_t rows, uint32_t cols);
     // Configure before Initialize for a flat local NCCL P2P communicator.
     void ConfigureLocalNcclP2p(uint32_t channelsPerPeer);
+    // MCCL 2.30.4 grouped Send/Recv, one host in local-rank order.
+    void ConfigureLocalMcclP2p() { m_mcclGroupedP2p = true; }
     const std::vector<uint16_t>& GetP2pPeerDeltas() const { return m_p2pPeerDeltas; }
     const std::vector<uint64_t>& GetConcurrentReceivedBytes() const { return m_gpuReceivedBytes; }
 
@@ -109,6 +111,7 @@ private:
     uint8_t m_protocolId;
     uint8_t m_remainderProtocolId{0};
     uint32_t m_p2pChannelsPerPeer{0};
+    bool m_mcclGroupedP2p{false};
     std::vector<uint16_t> m_p2pPeerDeltas;
 
     AlltoAllState m_state;

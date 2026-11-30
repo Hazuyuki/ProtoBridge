@@ -361,6 +361,8 @@ main(int argc, char* argv[])
     uint16_t rootRank = 0;
     uint32_t forceProtocol = 0;  // 0=auto, 1=LL, 2=LL128, 3=SIMPLE
     uint32_t p2pChannelsPerPeer = 0;
+    int32_t mcclOptimizationA2A = -1;
+    std::string mcclAllToAllDispatch;
     std::string ringProgress = "chunk";
     uint64_t ringBufferBytes = 4 * 1024 * 1024;
     uint32_t rootedRingChunksPerHop = DEFAULT_ROOTED_RING_CHUNKS_PER_HOP;
@@ -689,6 +691,8 @@ main(int argc, char* argv[])
     cmd.AddValue("computeBaseSIMPLE", "Base compute delay for SIMPLE protocol in ring AllReduce per-step (ns)", computeBaseSIMPLENs);
     cmd.AddValue("forceProtocol", "Force protocol: 0=auto, 1=LL, 2=LL128, 3=SIMPLE", forceProtocol);
     cmd.AddValue("p2pChannelsPerPeer", "Local NCCL communicator channel limit for the P2P LL cutoff (0=one-channel fallback)", p2pChannelsPerPeer);
+    cmd.AddValue("mcclOptimizationA2A", "MACA 3.9 alltoall_perf API switch (0=grouped, 1=mcclAllToAll)", mcclOptimizationA2A);
+    cmd.AddValue("mcclAllToAllDispatch", "Observed mcclAllToAll device path for switch 1 (grouped_p2p or native_collective)", mcclAllToAllDispatch);
     cmd.AddValue("ringProgress", "Ring AllReduce progress: chunk (legacy), slice (single-host NCCL SIMPLE), auto", ringProgress);
     cmd.AddValue("ringBufferBytes", "NCCL SIMPLE buffer bytes for slice progress (default 4 MiB)", ringBufferBytes);
     cmd.AddValue("rootedRingChunksPerHop", "Divisor K in the Broadcast/Reduce forwarding quantum dataSize/(ringHops*K)",
@@ -782,6 +786,25 @@ main(int argc, char* argv[])
                  "graph, replacing the hardcoded collective injector.",
                  protocolConfigPath);
     cmd.Parse(argc, argv);
+    if (mcclOptimizationA2A != -1 || !mcclAllToAllDispatch.empty())
+    {
+        if (mcclOptimizationA2A < 0 || mcclOptimizationA2A > 1 ||
+            (mcclOptimizationA2A == 0 && !mcclAllToAllDispatch.empty()) ||
+            collective != "alltoall" || protocolModelType != "ns3::McclProtocolModel" ||
+            FabricTypeFromString(fabricTypeStr) != FabricType::METAXLINK || numNodes != 1 || numGpus == 0 ||
+            (topology != "switched" && topology != "fullmesh") ||
+            (algorithm != "auto" && algorithm != "ring") || !protocolConfigPath.empty() ||
+            dataSize % numGpus != 0)
+        {
+            std::cerr << "MCCL benchmark dispatch requires flat single-host MetaXLink AllToAll with equal counts" << std::endl;
+            return 1;
+        }
+        if (mcclOptimizationA2A == 1 && mcclAllToAllDispatch != "grouped_p2p")
+        {
+            std::cerr << "mcclAllToAll needs its observed dispatch. Only the plain grouped_p2p fallback has a peer schedule in this simulator." << std::endl;
+            return 1;
+        }
+    }
 
     // Config-driven mode: load the .cfg + build the PEX bundle up front so the
     // BER fallback, protocol/FEC/payloadBuilder reassignment, and per-endpoint
@@ -2683,6 +2706,10 @@ main(int argc, char* argv[])
             {
                 a2a->ConfigureLocalNcclP2p(p2pChannelsPerPeer ? p2pChannelsPerPeer : 1);
             }
+            else if (mcclOptimizationA2A >= 0)
+            {
+                a2a->ConfigureLocalMcclP2p();
+            }
             a2a->Initialize(numGpus, dataSize, endpoints);
             a2a->SetCompletionCallback(MakeCallback(&OnCollectiveComplete));
             // Use AlltoAll-specific startup if provided, otherwise use protocol startup
@@ -3362,6 +3389,10 @@ main(int argc, char* argv[])
             else if (wireId == 2) wireProtocol = "LL128";
             else if (wireId == 3) wireProtocol = "SIMPLE";
         }
+        else if (mcclOptimizationA2A >= 0 && wireId == static_cast<int>(McclProtocol::SIMPLE))
+        {
+            wireProtocol = "SIMPLE";
+        }
     }
     std::cout << "executionPlanVersion=1" << std::endl;
     if (fullmeshReduceDelay)
@@ -3388,23 +3419,34 @@ main(int argc, char* argv[])
         std::cout << std::endl;
     };
     auto a2a = DynamicCast<AlltoAllInjector>(injector);
-    const bool localP2p = a2a && !a2a->GetP2pPeerDeltas().empty();
+    const bool localP2p = a2a && ncclProtocol && !a2a->GetP2pPeerDeltas().empty();
+    const bool mcclP2p = a2a && mcclOptimizationA2A >= 0;
+    if (mcclP2p)
+    {
+        std::cout << "mcclOptimizationA2A=" << mcclOptimizationA2A << std::endl;
+        std::cout << "mcclAllToAllApi=" << (mcclOptimizationA2A ? "mcclAllToAll" : "grouped_send_recv") << std::endl;
+        std::cout << "mcclAllToAllDispatch=grouped_p2p" << std::endl;
+        std::cout << "mcclBytesPerPeer=" << dataSize / numGpus << std::endl;
+    }
     if (localP2p)
     {
         std::cout << "alltoallStartupSource=" << (startupDelayNs || startupAlltoAllNs ? "explicit_delay" : "peer_protocol")
                   << std::endl;
         std::cout << "p2pChannelsPerPeer=" << (p2pChannelsPerPeer ? p2pChannelsPerPeer : 1) << std::endl;
         std::cout << "p2pChannelsPerPeerSource=" << (p2pChannelsPerPeer ? "configured" : "single_channel_fallback") << std::endl;
+    }
+    if (localP2p || mcclP2p)
+    {
         printList("p2pPeerDeltas", a2a->GetP2pPeerDeltas());
         std::cout << "p2pSentPayloadBytes=" << a2a->GetSentDataBytes() << std::endl;
         printList("p2pReceivedPayloadBytes", a2a->GetConcurrentReceivedBytes());
     }
     std::cout << "protocolSelectionPolicy="
-              << (localP2p && !requestedProtocolId ? "nccl_p2p_peer_bytes"
+              << (mcclP2p ? "mccl_profile_simple" : localP2p && !requestedProtocolId ? "nccl_p2p_peer_bytes"
                   : wireId >= 0 ? (protocolConstrainedByAlgorithm ? "algorithm_constraint"
                             : protoModel->GetForceProtocolId() ? "forced" : "size_threshold")
                          : wireProtocol) << std::endl;
-    std::cout << "protocolScope=" << (localP2p ? "peer" : numNodes > 1 ? "scale_up" : "sender") << std::endl;
+    std::cout << "protocolScope=" << (localP2p || mcclP2p ? "peer" : numNodes > 1 ? "scale_up" : "sender") << std::endl;
     uint32_t channels = 0; // 0 = the implementation does not model channels.
     std::string channelModel = "not_modelled";
     if (auto parallel = DynamicCast<NcclRingAllReduce>(injector))
