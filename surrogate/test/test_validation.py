@@ -148,12 +148,22 @@ def test_summary_uses_nearest_rank_and_rejects_missing_rows(scripts):
     assert stats["above_10_percent_count"] == 1
     assert stats["median_prediction_wall_us"] == 2.4
     assert stats["median_ns3_wall_ms"] == 13
+    assert stats["median_pair_speedup"] == pytest.approx(13000000 / 2400)
     assert not validate.summarize(rows, 2, 9)["passed"]
     assert not validate.summarize(rows, 1, 10)["passed"]
     assert not validate.summarize([], 5, 10)["passed"]
     rows.append(dict(status="failed"))
     stats = validate.summarize(rows, 5, 10)
     assert not stats["passed"] and stats["failures"] == 1 and stats["measured"] == 20
+
+
+def test_speedups_use_matched_pairs(scripts):
+    validate, _ = scripts
+    rows = [
+        dict(status="complete", abs_error_pct=0, prediction_wall_ns=p, ns3_wall_ns=t)
+        for p, t in [(100, 200), (1, 20), (5, 10)]
+    ]
+    assert validate.summarize(rows, 5, 10)["median_pair_speedup"] == 2
 
 
 @pytest.mark.parametrize(

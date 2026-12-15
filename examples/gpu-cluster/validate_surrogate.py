@@ -686,12 +686,20 @@ def summarize(rows, mean_limit, tail_limit):
     if errors:
         mean = statistics.mean(errors)
         p95 = errors[math.ceil(0.95 * len(errors)) - 1]
+        # Compare like with like before taking the median. The ratio of
+        # medians need not represent a typical pair on a mixed workload.
+        speedups = [
+            r["ns3_wall_ns"] / r["prediction_wall_ns"]
+            for r in rows
+            if "abs_error_pct" in r and r["prediction_wall_ns"] > 0
+        ]
         stats.update(
             mape_pct=mean,
             p95_pct=p95,
             max_pct=errors[-1],
             p99_pct=errors[math.ceil(0.99 * len(errors)) - 1],
             above_10_percent_count=sum(e > 10 for e in errors),
+            median_pair_speedup=statistics.median(speedups) if speedups else None,
             median_prediction_wall_us=statistics.median(
                 r["prediction_wall_ns"] for r in rows if "abs_error_pct" in r
             )
