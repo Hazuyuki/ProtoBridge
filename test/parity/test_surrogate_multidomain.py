@@ -449,6 +449,53 @@ def test_cpu_staging_during_a_shared_write_burst(credits):
     compare(flags, limit=0.10)
 
 
+def test_interleaved_trunk_and_receiver_overlap():
+    # Four local ordinals share each trunk. Three interleaved input
+    # streams fit on each receiver, apart from their coinciding tails.
+    flags = dict(
+        HIER,
+        numNodes=4,
+        collective="reducescatter",
+        dataSize=512 << 10,
+        interNodeLatency=250,
+        interNodeBandwidth=100,
+        rdmaSubmission="detailed",
+        rdmaDataPath="staged",
+        rdmaInitiator="cpu",
+        pcieModel="tlp",
+        pcieTopology="root",
+        pcieGeneration=5,
+        startupDelay=1,
+        startupLL=1,
+        startupLL128=1,
+        startupSIMPLE=1,
+        interNodeStartup=1,
+    )
+    compare(flags, limit=0.01)
+
+
+def test_gpu_staged_reads_and_copies_share_downstream():
+    flags = dict(
+        HIER,
+        numNodes=3,
+        collective="alltoall",
+        dataSize=12 * (20 << 10),
+        interNodeTopology="rail",
+        interNodeBandwidth=800,
+        rdmaSubmission="detailed",
+        rdmaDataPath="staged",
+        rdmaInitiator="gpu",
+        rdmaStagingBufferBytes=1 << 20,
+        pcieModel="tlp",
+        startupDelay=1,
+        startupLL=1,
+        startupLL128=1,
+        startupSIMPLE=1,
+        interNodeStartup=1,
+    )
+    compare(flags)
+
+
 @pytest.mark.parametrize(
     "nodes,gpus,op,fabric,latency,bandwidth,shard",
     [

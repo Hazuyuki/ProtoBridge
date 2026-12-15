@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from heapq import heappop, heappush
 
-from .fabric import ceildiv, local_path, ns
+from .fabric import ceildiv, local_path, ns, remote_exchange
 
 # Limit the dependency graph. Larger workloads use the steady rates in rdma.py.
 MAX_REQUESTS = 8192
@@ -73,6 +73,7 @@ class StagedExchange:
 
     def __init__(self, c, chunks, dense, queue_ns):
         self.c = c
+        self.dense = dense
         self.shared = c.pcieTopology == "switch"
         self.private = c.interNodeTopology == "fullmesh"
         self.proxy = self.private or c.interNodeTopology == "rail"
@@ -112,6 +113,7 @@ class StagedExchange:
         self.window = min(c.pcieMaxReadBytes, c.pcieCompletionBufferBytes, c.pcieTags * c.pcieMrrs)
         self.gaps = [deque(maxlen=c.pcieQueuePackets) for _ in range(c.numNodes)]
         self.trunk = defaultdict(int)
+        self.trunk_heads = {}
         self.spine = defaultdict(int)
         self.local = defaultdict(int)
         self.allocated = [0] * c.ranks
@@ -272,8 +274,25 @@ class StagedExchange:
         uplink = self.spines and step == _TRUNK
         forward = step != _RECEIVE and not self.private
         for port, arrivals in groups.items():
-            start = max(now - arrivals[0][2].wire, free[port])
+            begin = now - arrivals[0][2].wire
+            interleaved = step == _RECEIVE and any(
+                (src, k) in self.trunk_heads for src, k, _ in arrivals
+            )
+            if interleaved:
+                # Each host trunk multiplexes packets to several GPUs.
+                # The receiver has already forwarded part of this burst
+                # by the time its tails arrive. Preserve the head times.
+                begin = min(self.trunk_heads.pop((src, k), now - w.wire) for src, k, w in arrivals)
+            start = max(begin, free[port])
             end = start + sum(work.wire for _, _, work in arrivals)
+            if interleaved:
+                end = max(end, now + sum(w.head for _, _, w in arrivals[1:]))
+            if step == _TRUNK and self.c.interNodeTopology == "host" and len(arrivals) > 1:
+                if len({self.sequence[src][k][0] for src, k, _ in arrivals}) > 1:
+                    head = start
+                    for src, k, w in arrivals:
+                        self.trunk_heads[src, k] = head
+                        head += w.head
             free[port] = end
             # Sum the actual following WRs, including a possible short
             # tail. Equal-rate leaf and spine links pipeline a full burst.
@@ -287,8 +306,16 @@ class StagedExchange:
                     # With all receives posted, DMA can stream during the
                     # burst. With a finite pool, its releases follow the
                     # last fragment of each interleaved transfer.
-                    heappush(self.events, (tail + w.fill - w.sink, _WRITE, src, k))
-                    remaining += w.wire if self.fits else w.head
+                    start_write = tail + w.fill - w.sink
+                    if interleaved:
+                        start_write = max(now, start_write)
+                    heappush(self.events, (start_write, _WRITE, src, k))
+                    if interleaved and self.fits:
+                        # The earlier transfers can consume one DMA slot
+                        # each during the incoming packet train.
+                        remaining += min(w.wire, max(w.head, w.sink))
+                    else:
+                        remaining += w.wire if self.fits else w.head
 
     def _receive(self, now, src, k, dst, w):
         # AcquireReceiveStaging grants buffers in FIFO order. Until the
@@ -399,6 +426,38 @@ class StagedExchange:
         exposed = max(0, upstream + downstream - overlap - ready)
         return min(exposed, remaining + min(remaining, sink))
 
+    def _gpu_burst(self):
+        """Estimate a dense GPU-initiated exchange with all uploads posted.
+
+        After the last D2H copy, payload reads and H2D completions can
+        interleave at fragment granularity. Reserving the downstream port
+        for whole WRs can create artificial gaps on the final target host.
+        With one WR per peer and no pool turnover, the busy period on each
+        host is bounded by the slowest of issue, DMA and network service,
+        plus the initial fill and a local proxy hop where applicable.
+        """
+        c = self.c
+        g = c.gpusPerNode
+        count = len(self.sequence[0])
+        if (
+            not self.dense
+            or not self.shared
+            or not self.fits
+            or c.rdmaInitiator != "gpu"
+            or g < 2
+            or count != g * (c.numNodes - 1)
+        ):
+            return None
+        w = self.sequence[0][0][1]
+        transfers = g * count
+        launch = transfers * w.upload + w.d2h - w.upload + w.submit
+        control = self.control[w.size]
+        up = transfers * (w.sink + 2 * w.requests + control)
+        down = transfers * (w.source + w.download + 2 * control)
+        network = remote_exchange(c, w.size, True)
+        service = max(up, down, network, count * w.issue_gap)
+        return launch + w.fill + service + self.proxy_delay
+
     def _trunk_train(self):
         """Estimate a synchronized refill train on a single host pair.
 
@@ -482,4 +541,8 @@ class StagedExchange:
         quiet = self.quiet + drain
         if trunk:
             quiet = max(quiet, trunk + self.sequence[0][-1][1].ack)
-        return ready, max(0, quiet - ready), max(0, self.reuse + drain - ready)
+        continuous = self._gpu_burst()
+        if continuous is not None:
+            ready = min(ready, continuous)
+            quiet = min(quiet, continuous + self.sequence[0][-1][1].ack)
+        return ready, max(0, quiet - ready), max(0, min(quiet, self.reuse + drain) - ready)
