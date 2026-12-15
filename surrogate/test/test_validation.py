@@ -41,9 +41,18 @@ def test_validation_matrix_is_reproducible(scripts):
         "pcie-mesh",
     }
     # Every input can be predicted with only the data present before the packet run.
+    routes = set()
     for domain, flags in runs:
         assert "simTimeNs" not in flags and "completedNs" not in flags
         assert validate.predict(domain, flags)[0] > 0
+        if domain == "hierarchical-rdma":
+            routes.add((flags["interNodeTopology"], flags["rdmaDataPath"], flags["collective"]))
+    assert routes == {
+        (fabric, memory, op)
+        for fabric in validate.FABRICS
+        for memory in validate.MEMORIES
+        for op in validate.COLLECTIVES
+    }
 
 
 def test_summary_uses_nearest_rank_and_rejects_missing_rows(scripts):

@@ -10,12 +10,12 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from heapq import heappop, heappush
 
-from .fabric import ceildiv, ns
+from .fabric import ceildiv, local_path, ns
 
 # Limit the dependency graph. Larger workloads use the steady rates in rdma.py.
 MAX_REQUESTS = 8192
 MAX_REQUESTS_PER_RANK = 256
-_RELEASE, _SEND, _TRUNK, _RECEIVE, _WRITE, _ACK = range(6)
+_RELEASE, _SEND, _TRUNK, _SPINE, _RECEIVE, _WRITE, _ACK = range(7)
 
 
 def _controls(c, size):
@@ -43,14 +43,21 @@ class StagedWork:
     source: int
     sink: int
     ack: int
+    local: int = 0
 
 
 class StagedExchange:
-    """Schedule ordered peer writes over host trunks or a ToR."""
+    """Schedule ordered peer writes over local, uplink and receiving ports."""
 
     def __init__(self, c, chunks, dense, queue_ns):
         self.c = c
         self.shared = c.pcieTopology == "switch"
+        self.private = c.interNodeTopology == "fullmesh"
+        self.proxy = self.private or c.interNodeTopology == "rail"
+        self.proxy_delay = local_path(c).fixed if self.proxy else 0
+        self.spines = (
+            (c.interNodeSpines or c.gpusPerNode) if c.interNodeTopology == "leafspine" else 0
+        )
         self.queue_ns = queue_ns
         self.sequence = []
         g = c.gpusPerNode
@@ -81,6 +88,8 @@ class StagedExchange:
         self.window = min(c.pcieMaxReadBytes, c.pcieCompletionBufferBytes, c.pcieTags * c.pcieMrrs)
         self.gaps = [deque(maxlen=c.pcieQueuePackets) for _ in range(c.numNodes)]
         self.trunk = defaultdict(int)
+        self.spine = defaultdict(int)
+        self.local = defaultdict(int)
         self.allocated = [0] * c.ranks
         self.ready = self.quiet = self.reuse = 0
 
@@ -182,11 +191,35 @@ class StagedExchange:
             tags = min(self.c.pcieTags, ceildiv(w.size, self.c.pcieMrrs))
             end = max(finish, active[-1][0]) if active else finish
             active.append((end, min(w.size, self.window), tags))
-        self.tx[src] = max(finish, max(self.tx[src], now) + w.wire)
+        if self.proxy:
+            # Private inter-host links can run in parallel. A rail has a
+            # single transmitter for the corresponding local ordinal.
+            g = self.c.gpusPerNode
+            dst = self.sequence[src][k][0] % g
+            arrival = max(finish, now + w.wire)
+            if src % g != dst:
+                port = (src, dst) if self.c.intraNodeTopology == "fullmesh" else src
+                self.local[port] = max(self.local[port], now) + w.local
+                arrival = max(arrival, self.local[port]) + self.proxy_delay
+                self.tx[src] = finish if self.private else max(finish, self.local[port])
+            else:
+                self.tx[src] = finish if self.private else arrival
+        else:
+            self.tx[src] = max(finish, max(self.tx[src], now) + w.wire)
+            arrival = self.tx[src]
         if self.sendq[src]:
             self._arm_send(src, issued)
-        step = _TRUNK if self.c.interNodeTopology == "host" else _RECEIVE
-        heappush(self.events, (self.tx[src], step, src, k))
+        step = _RECEIVE if self.c.interNodeTopology == "tor" else _TRUNK
+        heappush(self.events, (arrival, step, src, k))
+
+    def _trunk_port(self, src, dst):
+        """First shared link on the route, also used for the reverse ACK."""
+        g = self.c.gpusPerNode
+        if self.spines:
+            return src // g, dst % g % self.spines
+        if self.proxy:
+            return src // g, dst if self.private else dst % g
+        return src // g, dst // g
 
     def _forward(self, now, step, src, k):
         """The switch interleaves simultaneous arrivals at fragment granularity."""
@@ -194,27 +227,37 @@ class StagedExchange:
         g = self.c.gpusPerNode
         while True:
             dst, w = self.sequence[src][k]
-            port = (src // g, dst // g) if step == _TRUNK else dst
+            if step == _TRUNK:
+                port = self._trunk_port(src, dst)
+            elif step == _SPINE:
+                port = (dst // g, dst % g % self.spines)
+            else:
+                port = dst
             groups[port].append((src, k, w))
             if not self.events or self.events[0][:2] != (now, step):
                 break
             _, _, src, k = heappop(self.events)
-        free = self.trunk if step == _TRUNK else self.rx
+        free = self.trunk if step == _TRUNK else self.spine if step == _SPINE else self.rx
+        uplink = self.spines and step == _TRUNK
+        forward = step != _RECEIVE and not self.private
         for port, arrivals in groups.items():
             start = max(now - arrivals[0][2].wire, free[port])
             end = start + sum(work.wire for _, _, work in arrivals)
             free[port] = end
-            for index, (src, k, w) in enumerate(arrivals):
-                following = len(arrivals) - 1 - index
-                if step == _TRUNK:
-                    heappush(self.events, (end - following * w.head, _RECEIVE, src, k))
+            # Sum the actual following WRs, including a possible short
+            # tail. Equal-rate leaf and spine links pipeline a full burst.
+            remaining = 0
+            for src, k, w in reversed(arrivals):
+                tail = end - remaining
+                if forward:
+                    heappush(self.events, (tail, _SPINE if uplink else _RECEIVE, src, k))
+                    remaining += w.wire if uplink else w.head
                 else:
                     # With all receives posted, DMA can stream during the
                     # burst. With a finite pool, its releases follow the
                     # last fragment of each interleaved transfer.
-                    spacing = w.wire if self.fits else w.head
-                    tail = end - following * spacing
                     heappush(self.events, (tail + w.fill - w.sink, _WRITE, src, k))
+                    remaining += w.wire if self.fits else w.head
 
     def _receive(self, now, src, k, dst, w):
         # AcquireReceiveStaging grants buffers in FIFO order. Until the
@@ -343,7 +386,7 @@ class StagedExchange:
                     self.reuse = max(self.reuse, now)
             elif step == _SEND:
                 self._send(now, src, k, w)
-            elif step in (_TRUNK, _RECEIVE):
+            elif step in (_TRUNK, _SPINE, _RECEIVE):
                 self._forward(now, step, src, k)
             elif step == _WRITE:
                 self._receive(now, src, k, dst, w)
@@ -351,7 +394,12 @@ class StagedExchange:
                 # An ACK queues behind data in the reverse direction. A
                 # shared root can reserve DMA bandwidth ahead of NIC issue.
                 tx = min(self.tx[dst], now + w.wire) if self.shared else self.tx[dst]
-                ack = max(now, tx, self.trunk[dst // g, src // g], self.rx[src]) + w.ack
+                link = self.trunk.get(self._trunk_port(dst, src), 0)
+                if self.spines:
+                    link = max(link, self.spine[src // g, src % g % self.spines])
+                ack = max(now, tx, link, self.rx[src]) + w.ack
+                if src % g != dst % g:
+                    ack += self.proxy_delay
                 heappush(self.events, (ack, _RELEASE, src, k))
                 self.quiet = max(self.quiet, ack)
         drain = self._queue_drain()

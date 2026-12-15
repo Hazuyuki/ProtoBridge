@@ -314,6 +314,30 @@ def test_against_packet_time(flags):
     compare(flags)
 
 
+@pytest.mark.parametrize("topology", ["leafspine", "rail", "fullmesh"])
+@pytest.mark.parametrize("path", ["gpudirect", "host", "staged"])
+@pytest.mark.parametrize("op", ["allgather", "alltoall"])
+def test_hierarchical_rdma_routes(topology, path, op):
+    """Matching ordinals, forwarding through local GPUs and concurrent spines."""
+    flags = dict(
+        HIER,
+        numNodes=3,
+        linksPerGpu=4,
+        collective=op,
+        dataSize=12 * (32 << 10),
+        startupDelay=1,
+        interNodeTopology=topology,
+        interNodeBandwidth=200,
+        interNodeStartup=1,
+        rdmaSubmission="detailed",
+        rdmaDataPath=path,
+        pcieModel="tlp",
+    )
+    if topology == "leafspine":
+        flags["interNodeSpines"] = 2
+    compare(flags, limit=0.10)
+
+
 @pytest.mark.parametrize(
     "nodes,gpus,op,fabric,latency,bandwidth,shard",
     [

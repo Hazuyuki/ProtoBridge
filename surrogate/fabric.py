@@ -263,6 +263,17 @@ def local_exchange(c, size, protocol, participants, *, rotating=False):
     return train.flight + train.stalls + sent - train.service + max(sent, c.switchArbInterval)
 
 
+def spine_load(c, all_peers):
+    """Width, start offset and serialized transfers on the busiest spine."""
+    g = c.gpusPerNode
+    spines = c.interNodeSpines or g
+    # Destination i is pinned to spine i % spines. The last spine
+    # at maximum load gets its first packet after this many peers.
+    width = ceildiv(g, spines)
+    skew = (g - 1) % spines if all_peers else 0
+    return width, skew, (2 * c.numNodes - 3) * width * (g if all_peers else 1) + skew
+
+
 def remote_exchange(c, size, all_peers, *, flat_protocol=None):
     """Same-rank exchanges or a dense exchange between all remote ranks.
 
@@ -300,12 +311,7 @@ def remote_exchange(c, size, all_peers, *, flat_protocol=None):
         wait = max(0, c.switchArbInterval - elapsed) if n > 2 or g > 1 else 0
         return burst.duration + (offset + trunk - 1) * burst.service + drain + wait
     if c.interNodeTopology == "leafspine":
-        spines = c.interNodeSpines or g
-        width = ceildiv(g, spines)
-        # Destination i is pinned to spine i % spines. The last spine
-        # at maximum load gets its first packet after this many peers.
-        skew = (g - 1) % spines if all_peers else 0
-        load = (2 * n - 3) * width * peers + skew
+        width, skew, load = spine_load(c, all_peers)
         # An oversubscribed leaf queues before the spine. Otherwise
         # contention starts at the destination-facing port.
         elapsed = (1 + skew) if width > 1 else (g if peers > 1 else n - 1)

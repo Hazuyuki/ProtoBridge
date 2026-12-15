@@ -252,7 +252,7 @@ def stratum(rng, i, samples):
             )
         yield "rdma-" + mode, base
 
-    for t, path, op in product(("host", "tor"), MEMORIES, COLLECTIVES):
+    for t, path, op in product(FABRICS, MEMORIES, COLLECTIVES):
         g = pick((2, 4, 8))
         p = dict(
             net(t, g),
@@ -265,6 +265,8 @@ def stratum(rng, i, samples):
             pcieTopology=pick(("switch", "root")),
             rdmaInitiator=pick(("gpu", "cpu")),
         )
+        if i % 3 == 1:
+            p.update(intraNodeTopology="fullmesh", intraNodeAlgorithm="fullmesh")
         p["dataSize"] = size(10, 18) * g * p["numNodes"]
         yield "hierarchical-rdma", p
 
@@ -679,20 +681,25 @@ def main(argv=None):
         for k, v in {**groups, "overall": rows}.items()
     }
     passed = all(s["passed"] for s in stats.values())
-    paths = {
-        path: summarize(
-            [
-                r
-                for r in groups["hierarchical-rdma"]
-                if json.loads(r["flags"])["rdmaDataPath"] == path
-            ],
-            opts.mean_limit,
-            opts.tail_limit,
-        )
-        for path in MEMORIES
-        if "hierarchical-rdma" in groups
-    }
-    summary = dict(meta, stats=stats, hierarchical_rdma_paths=paths, passed=passed)
+    paths = defaultdict(list)
+    routes = defaultdict(list)
+    for row in groups.get("hierarchical-rdma", []):
+        flags = json.loads(row["flags"])
+        path = flags["rdmaDataPath"]
+        paths[path].append(row)
+        routes[flags["interNodeTopology"], path].append(row)
+    summary = dict(
+        meta,
+        stats=stats,
+        hierarchical_rdma_paths={
+            k: summarize(v, opts.mean_limit, opts.tail_limit) for k, v in paths.items()
+        },
+        hierarchical_rdma_routes={
+            f"{topology}/{path}": summarize(v, opts.mean_limit, opts.tail_limit)
+            for (topology, path), v in routes.items()
+        },
+        passed=passed,
+    )
     (opts.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"{'Domain':<21}   Cases   Failed     MAPE%     P95%     Max%   Pass")
     for name, group in stats.items():

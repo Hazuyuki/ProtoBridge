@@ -9,7 +9,7 @@ ns-3 runtime, traces or per-packet event queue are needed.
 from collections import deque
 from dataclasses import dataclass, replace
 
-from .fabric import ceildiv, ns, remote_path, wire_bytes
+from .fabric import ceildiv, local_path, ns, remote_path, spine_load, wire_bytes
 from .pcie import PcieTransfer, pcie_transfer
 from .schedule import Stage
 from .staging import MAX_REQUESTS, MAX_REQUESTS_PER_RANK, StagedExchange, StagedWork
@@ -571,9 +571,18 @@ def _shared_bus(c, size, messages, trunk):
         # Matched rails concentrate concurrent writes on each NIC. For a
         # dense exchange those writes are distributed across g NICs.
         preceding = send
-        if messages == c.numNodes - 1:
+        if messages == c.numNodes - 1 and offset:
             overlap = max(0, load * send - (work.ready - work.service))
-            preceding += (g * src - send) * min(1, overlap / max(1, load * send))
+            fraction = min(1, overlap / max(1, load * send))
+            # Earlier peers have an initial read window in flight. Once
+            # every stream has also filled a posted queue, the reverse
+            # burst can delay subsequent reads at the shared root.
+            window = min(c.pcieMaxReadBytes, c.pcieCompletionBufferBytes, c.pcieTags * c.pcieMrrs)
+            queue = c.pcieQueuePackets * c.pcieMps
+            early = max(0, 1 - (messages - 1) * window / chunk)
+            late = max(0, 1 - messages * (window + queue) / chunk)
+            preceding += (g * src - send) * fraction * early
+            busy += max(0, g * src - busy) * fraction * late * offset / load
         return (work.ready - work.service + round(load * busy + offset * preceding), work.ack)
 
     d2h, h2d = _copy(c, chunk, False), _copy(c, chunk, True)
@@ -624,6 +633,16 @@ def _duplex(c, flow, size):
     return send, flow.sink + requests * mrd
 
 
+def _proxy_service(c, size):
+    """Local serialization of a WR forwarded through another GPU."""
+    path = local_path(c)
+    count, _, _, wire, last = _fragments(c, size, False)
+    head = ns(wire + 41, path.gbps)
+    if path.hops == 1:
+        return ceildiv(count, path.lanes) * head
+    return (count - 1) * head + ns(last + 41, path.gbps)
+
+
 def _staged_cost(c, size, count):
     w, _ = _work(c, size, "write", count)
     upload = _copy(c, size, False)
@@ -648,6 +667,7 @@ def _staged_cost(c, size, count):
         w.source,
         w.sink,
         _control(c) + cq,
+        _proxy_service(c, size) if c.interNodeTopology in ("fullmesh", "rail") else 0,
     )
 
 
@@ -666,18 +686,14 @@ def _incast(c, flow, size, dense, messages):
     overlap = max(0, injection - (flow.ready - flow.service))
     fraction = min(1, overlap / max(1, injection))
     mean = source + round((blocked - source) * fraction)
-    if (
-        c.pcieModel != "tlp"
-        or c.rdmaDataPath == "staged"
-        or c.interNodeTopology not in ("host", "tor")
-    ):
+    if c.pcieModel != "tlp" or c.rdmaDataPath == "staged" or c.interNodeTopology == "ring":
         return mean, mean, sink, 0
 
     k = flow.network
     if c.numNodes == 2:
         # With dedicated ports and only one remote host, the last
         # incoming burst has no following message to hold up.
-        if c.interNodeTopology == "tor":
+        if c.interNodeTopology != "host":
             mean = source + round((mean - source) * (messages - 1) / messages)
         return mean, mean, sink, 0
 
@@ -705,6 +721,40 @@ def _incast(c, flow, size, dense, messages):
     return source, mean, sink, stall
 
 
+def _proxy_phase(c, size, flow, shared):
+    """Dense exchanges through the local GPU attached to the destination rail.
+
+    Equal ordinals use direct NIC routes. Other ordinals incur a local
+    hop both for the payload and on the ACK path. All forwarded traffic
+    on a switched host starts on device zero. With local point-to-point
+    links, different proxies can be fed independently.
+    """
+    g, groups = c.gpusPerNode, c.numNodes - 1
+    messages = g * groups
+    private = c.interNodeTopology == "fullmesh"
+    path = local_path(c)
+    local = _proxy_service(c, size)
+    peers = groups if path.hops == 1 else groups * (g - 1)
+    # Private links deliver the streams of all source hosts in parallel.
+    k = flow.network
+    ingress = replace(flow, network=ceildiv(k, groups)) if private else flow
+    source, _, sink, _ = _incast(c, ingress, size, True, messages)
+    fill = flow.ready - flow.service
+    bus = 0
+    if shared:
+        source = max(source, g * flow.source)
+        ready, _ = _shared_bus(c, size, messages, 1)
+        bus = ready - fill
+    lead = max((messages - 1) * source, (peers - 1) * local)
+    drain = max(messages * sink, (g if private else messages) * k)
+    direct = g if private else (2 * groups - 1) * g
+    forwarded = g if private else messages + (groups - 1) * (g - 1)
+    indirect = max(bus, lead + drain, forwarded * k) + path.fixed
+    busy = max(direct * k, indirect)
+    extra_ack = max(0, indirect + path.fixed - busy)
+    return fill + busy, flow.ack + extra_ack, 0
+
+
 def remote_phase(c, size, dense):
     """Return data-ready latency, CQ tail and a potential staging barrier."""
     if not size:
@@ -713,7 +763,7 @@ def remote_phase(c, size, dense):
     peers = g if dense else 1
     messages = (n - 1) * peers
     staged = c.rdmaDataPath == "staged"
-    if staged and c.pcieModel == "tlp" and c.interNodeTopology in ("tor", "host"):
+    if staged and c.pcieModel == "tlp" and c.interNodeTopology != "ring":
         chunk = min(c.rdmaStagingChunkBytes, size)
         count = messages * ceildiv(size, chunk)
         if count * c.ranks <= MAX_REQUESTS and count <= min(
@@ -736,18 +786,33 @@ def remote_phase(c, size, dense):
         trunk = g * peers
         drain = serial * k if dense else (n - 2) * head + max(0, n - 1 - g) * (k - head)
         wire = (trunk + serial) * k + drain
-    elif c.interNodeTopology == "tor":
+    elif c.interNodeTopology in ("tor", "rail"):
         wire = (2 * messages - 1) * k
     elif c.interNodeTopology == "leafspine":
-        trunk = ceildiv(g, c.interNodeSpines or g) * messages
-    if (
+        width, _, load = spine_load(c, dense)
+        trunk = width * messages
+        wire = load * k
+    shared = (
         c.pcieModel == "tlp"
         and c.pcieTopology == "switch"
         and c.rdmaDataPath != "gpudirect"
         and (g > 1 or n > 2)
-    ):
+    )
+    if dense and g > 1 and c.interNodeTopology in ("fullmesh", "rail") and not staged:
+        return _proxy_phase(c, size, flow, shared)
+    if shared:
         ready, quiet = _shared_bus(c, size, messages, trunk)
         return max(ready, flow.ready - flow.service + wire), quiet, 0
+    if c.interNodeTopology == "fullmesh" and not staged:
+        # Each remote host has a private link. While the sink keeps up
+        # only source reads serialize. Otherwise the incoming streams
+        # share a PCIe port, each with a fraction of the wire interval.
+        ingress = replace(flow, network=ceildiv(k, messages))
+        source, mean, sink, _ = _incast(c, ingress, size, False, messages)
+        if messages * sink < k:
+            return flow.ready + (messages - 1) * source, flow.ack, 0
+        busy = max(flow.service, source) + (messages - 1) * (mean + sink)
+        return flow.ready - flow.service + busy, flow.ack, 0
     # Last destination in submission order waits for earlier messages,
     # then drains its fan-in. Parallel host trunks serialize independently.
     source, mean, sink, stall = _incast(c, flow, size, dense, messages)
