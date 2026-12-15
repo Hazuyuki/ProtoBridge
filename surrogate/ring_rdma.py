@@ -102,6 +102,13 @@ class _Window:
         self.release[src, phase % self.peers].append(end + self.ack)
         self.quiet = max(self.quiet, end + self.ack)
 
+    def remaining(self, now):
+        return tuple(
+            (key, tuple(t - now for t in queue if t > now))
+            for key, queue in self.release.items()
+            if queue and queue[-1] > now
+        )
+
 
 def detailed_ring(c, size, local, passes, overhead, channels=1, reverse=True):
     """Return time to receive the last shard and the remaining CQ wait."""

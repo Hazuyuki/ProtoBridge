@@ -93,6 +93,47 @@ def test_credit_window_and_parallel_lanes():
     assert model.predict(size, vcBufferSizeBytes=131072) == model.predict(size, vcCredits=1)
 
 
+@pytest.mark.parametrize("topology", ["host", "leafspine", "fullmesh"])
+@pytest.mark.parametrize("submission", ["startup", "detailed"])
+def test_rotated_ring_shortcuts_preserve_the_complete_schedule(monkeypatch, topology, submission):
+    from surrogate import multiring
+
+    model = Surrogate(
+        numNodes=16,
+        gpusPerNode=8,
+        interNodeTopology=topology,
+        interNodeSpines=2 if topology == "leafspine" else 0,
+        intraNodeTopology="fullmesh",
+        numLanes=4,
+        bandwidth=400,
+        latency=135,
+        interNodeBandwidth=200,
+        interNodeLatency=950,
+        algorithm="ncclring",
+        ringChannels=8,
+        rdmaSubmission=submission,
+        rdmaQueueDepth=1 if topology == "fullmesh" else 128,
+        pcieModel="tlp" if submission == "detailed" else "bandwidth",
+    )
+    size = 32 << 20
+    issue = multiring.RingPorts.issue
+    calls = 0
+
+    def count_issues(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return issue(*args, **kwargs)
+
+    monkeypatch.setattr(multiring.RingPorts, "issue", count_issues)
+    result = model.estimate(size)
+    shortened = calls
+    calls = 0
+    monkeypatch.setattr(multiring, "_MIN_PERIODIC_WORK", 1 << 30)
+    monkeypatch.setattr(multiring, "_saturated_trunk", lambda *args: None)
+    assert model.estimate(size) == result
+    assert shortened < calls
+
+
 def test_staged_ring_limits_the_dependency_graph_for_large_messages(monkeypatch):
     from surrogate import ring_rdma
 
@@ -124,6 +165,27 @@ def test_staged_ring_limits_the_dependency_graph_for_large_messages(monkeypatch)
     assert 0 < calls <= ring_rdma.MAX_REQUESTS
     assert second.total_ns > first.total_ns > 0
     assert sum(stage.startup_ns for stage in first.stages) == 1
+
+
+def test_trunk_fast_path_requires_continuous_service_and_a_hidden_drain():
+    from surrogate.fabric import Train
+    from surrogate.multiring import _saturated_trunk
+    from surrogate.ring_rdma import _Window
+
+    local = Train(1, 4, 4, 10)
+    remote = Train(1, 80, 80, 150)
+    window = _Window(Scenario(**HOSTS), 8, 80, 100)
+    assert _saturated_trunk(local, remote, 8, 4, 1, 30, 0, window) == 30 * 320 + 150
+    # Check uneven Clos fan-in, a late local tail, a shallow SQ and a
+    # network train that drains faster than its source DMA.
+    assert _saturated_trunk(local, remote, 8, 4, 3, 30, 0, window) is None
+    tail = replace(local, flight=78)
+    assert _saturated_trunk(tail, remote, 8, 4, 1, 30, 0, window) is None
+    window.slots = 2
+    assert _saturated_trunk(local, remote, 8, 4, 1, 30, 0, window) is None
+    window.slots = 8
+    window.wire = 60
+    assert _saturated_trunk(local, remote, 8, 4, 1, 30, 0, window) is None
 
 
 def test_rdma_queue_does_not_charge_an_ack_before_the_first_write():

@@ -8,6 +8,9 @@ from itertools import count
 from .duplex import LaneSwitch, stripe_for
 from .fabric import ceildiv, local_path, remote_path, wire_bytes
 
+# Smaller schedules are cheaper to evaluate than to check for recurrence.
+_MIN_PERIODIC_WORK = 4096
+
 
 def _extend(times, ranks, steps):
     """Extrapolate between matching positions, charging drain once."""
@@ -208,6 +211,59 @@ class RingPorts:
         return end - train.service
 
 
+def _saturated_trunk(local, remote, ranks, channels, trunks, steps, overhead, window):
+    """Finish time if even the last local arrival can keep the uplink busy.
+
+    At most one channel per source crosses the host boundary in a step.
+    Allow one preceding local burst to be draining when the next starts.
+    A whole turn, including the last send on the busiest trunk, must also
+    fit within one service interval per position. Use the full schedule
+    near the transition and whenever a shallow SQ can stall the sender.
+    """
+    # When a DMA takes longer than the wire transfer, interleaving
+    # successive requesters can leave gaps between reserved trunk slots.
+    if window and window.wire != remote.service:
+        return None
+    # The final two departures can belong to the same channel. The
+    # earlier one may need another local hop after the trunk drains.
+    if local.duration + overhead > remote.service:
+        return None
+    load, partial = divmod(channels, min(channels, trunks))
+    if partial:
+        return None
+    interval = load * remote.service
+    hop = local.duration + (channels - 1) * local.service + overhead
+    arrival = interval + remote.duration - remote.service
+    if 2 * hop > interval or (ranks - 1) * hop + arrival + overhead > ranks * interval:
+        return None
+    # Successive transfers from the same requester can be consecutive
+    # in a burst, even when more channels share the trunk on average.
+    if window and remote.duration + window.ack > window.slots * remote.service:
+        return None
+    finish = (steps - 1) * interval + arrival
+    if window:
+        window.quiet = finish + window.ack
+    return finish
+
+
+def _ring_state(frontier, epoch, ports, nic, trunks, window):
+    """State relative to the next event, for channels that never reverse."""
+    now = frontier[0][0]
+
+    def relative(row):
+        return tuple(t - now if t > now else 0 for t in row)
+
+    if ports.split:
+        local = tuple(relative(row) for row in ports.free[0])
+    else:
+        local = relative(ports.free[0])
+    # Every (src, channel, step) occurs at most once. A translation of
+    # all the times and step numbers preserves the heap's tie breaking.
+    pending = frozenset((t - now, src, ch, step - epoch) for t, src, ch, step in frontier)
+    queues = window.remaining(now) if window else ()
+    return pending, tuple(ports.offset), local, relative(nic[0]), relative(trunks), queues
+
+
 def mixed_ring(
     c, local, remote, passes, overhead, channels=1, reverse=True, *, relay=None, window=None
 ):
@@ -219,7 +275,6 @@ def mixed_ring(
     """
     g = c.gpusPerNode
     length = c.ranks - 1
-    frontier = [(0, rank, channel, 0) for rank in range(g) for channel in range(channels)]
     nic = [[0] * g for _ in range(passes)]
     # ReduceScatter and the reversed AllGather can be active at once.
     # A host switch has one uplink per peer host. The two neighbours
@@ -229,7 +284,7 @@ def mixed_ring(
     if c.interNodeTopology == "leafspine":
         trunks = [0] * min(g, c.interNodeSpines or g)
     elif c.interNodeTopology == "host":
-        trunks = [0] * min(passes, c.numNodes - 1)
+        trunks = [0] * min(passes if reverse else 1, c.numNodes - 1)
     path = local_path(c)
     proxy = relay
     if not c.detailed and c.interNodeTopology in ("rail", "fullmesh") and g > 1:
@@ -248,7 +303,22 @@ def mixed_ring(
         )
         if busy is not None:
             return busy
+    steps = passes * length
+    if not reverse and not proxy and trunks:
+        finish = _saturated_trunk(local, remote, g, channels, len(trunks), steps, overhead, window)
+        if finish is not None:
+            return finish
+
+    frontier = [(0, rank, channel, 0) for rank in range(g) for channel in range(channels)]
     ports = RingPorts(path, g, passes, local, proxy)
+    # Look for an exact recurrence after multiples of one step's work.
+    # Keep one checkpoint and double the interval between replacements.
+    # No sampling error is introduced when a queue or cursor drifts.
+    width = len(frontier)
+    detect = not reverse and width * steps >= _MIN_PERIODIC_WORK
+    checkpoint = None
+    tick = epoch = extra = 0
+    saved = baseline = 0
     finish = 0
     while frontier:
         now, src, channel, step = heappop(frontier)
@@ -286,8 +356,26 @@ def mixed_ring(
         end = begin + train.duration
         if crosses and window:
             window.observe(end, src, phase)
-        if step + 1 == passes * length:
+        if step + 1 == steps:
             finish = max(end, finish)
         else:
             heappush(frontier, (end + overhead, dst, channel, step + 1))
-    return finish
+        if detect:
+            tick += 1
+            if tick == width and len(frontier) == width:
+                tick = 0
+                epoch += 1
+                state = _ring_state(frontier, epoch, ports, nic, trunks, window)
+                if state == checkpoint:
+                    remaining = steps - 1 - max(item[3] for item in frontier)
+                    repeats = remaining // (epoch - saved)
+                    extra = repeats * (frontier[0][0] - baseline)
+                    steps -= repeats * (epoch - saved)
+                    detect = False
+                elif epoch & (epoch - 1) == 0:
+                    checkpoint = state
+                    saved = epoch
+                    baseline = frontier[0][0]
+    if window:
+        window.quiet += extra
+    return finish + extra

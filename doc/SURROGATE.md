@@ -111,13 +111,22 @@ lanes. Each receiver accumulates effective bytes per channel, so an early
 fragment of the next step can advance the current one. On a shared uplink
 the last fragment waits for interleaved senders.
 
-With startup-only submission this calculation budgets 2048 stripes across all channels. For longer
-rings it compares matching positions in successive rotations, leaving the
-final drain out of the estimated period. Single-channel transfers, cases
+With startup-only submission this calculation budgets 2048 stripes across
+all channels. For longer rings it compares matching positions in
+successive rotations and excludes the final drain from the estimated
+period. Single-channel transfers, cases
 that cannot fit two sample rotations, detailed RDMA, FEC, credit-limited
 paths and links whose remote service hides local contention use whole
 transfer reservations. The multi-host estimate assumes equal-sized
 shards, so individual arrival orders can differ for byte remainders.
+
+For long unidirectional rings the reservation model can skip repetitions
+when the outstanding work, relative arrival times, port availability
+and spray positions match an earlier step. It evaluates the remaining
+drain explicitly. A separate fast path uses the service time of a
+saturated trunk when even a late local burst can keep up, the last local
+hop fits between departures and the sender has enough queue slots.
+Otherwise the scheduler resolves competing transfers in issue order.
 
 On a physical ring, an endpoint can inject on several lanes, while a relay
 uses one device per direction. A full exchange tracks the spray position
