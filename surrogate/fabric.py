@@ -176,55 +176,82 @@ def proxy_train(c, size):
     return Train(first.pieces, remote.head, service, full - service)
 
 
+def _rail_overlap(hosts, sources, lanes, pieces):
+    """Earlier fragments queued for the last host on a partial stripe.
+
+    Between two peers on a private local link, a fragmented direct
+    send resets the spray offset. Each peer then uses the same set of
+    longer lanes. A short lane can start sending to the last host while
+    other lanes are still serving the preceding hosts.
+    """
+    rounds, long_lanes = divmod(pieces, lanes)
+    if not long_lanes or hosts < 2:
+        return 0
+    # At most one extra fragment per preceding host and long lane.
+    # Use the mean position among tied arrivals on the same tick.
+    extra = sources * long_lanes
+    lead = (hosts - 1) * extra - ceildiv(extra, 2)
+    # Only the traffic on the shorter lanes can move ahead.
+    short = (hosts - 1) * sources * rounds * (lanes - long_lanes)
+    return min(lead, short)
+
+
 def _dense_proxy(c, size, burst, flat_protocol):
     """Last remote peer in a destination-ordered exchange through proxies."""
     n, g = c.numNodes, c.gpusPerNode
+    hosts, sources = n - 1, g - 1
     proxy = proxy_train(c, size)
     local = local_path(c)
-    if local.hops == 1:
-        skew = n - 2
-    else:
-        skew = (n - 1) * (g - 1) - 1
+    direct = local.hops == 1
+    lanes = local.lanes if direct else 1
     frame = ceildiv(wire_bytes(c, size, c.interNodeFabricType), proxy.pieces)
     head = ns(frame + 41, local.gbps)
-    injection = head * ceildiv(proxy.pieces, local.lanes if local.hops == 1 else 1)
-    if local.hops == 1:
-        # Each sender has its own direct link to the proxy.
-        extra = (g - 2) * burst.service
-    else:
-        # Concurrent inputs use a single ingress lane each. The switch
-        # stripes their fragments over the proxy's egress lanes. The last
-        # remote transmission waits for either the previous fragment or
-        # the arrival of the last (possibly incomplete) local wave.
-        width = min(g - 1, local.lanes)
-        pieces = proxy.pieces * (g - 1)
+    injection = head * ceildiv(proxy.pieces, lanes)
+
+    def merged(senders, fanin=1):
+        # A switched proxy receives one lane per sender up to the
+        # egress width. Direct links have independent lane groups.
+        width = senders * lanes if direct else min(senders, local.lanes)
+        pieces = proxy.pieces * senders
         waves, last = divmod(pieces - 1, width)
-        merged = max(pieces * proxy.head, waves * head + (last + 1) * proxy.head)
-        single = (proxy.pieces - 1) * max(head, proxy.head) + proxy.head
-        extra = merged - single
-    indirect = proxy.duration + skew * injection + extra
-    # Concurrent proxies can queue on the local switch and (for rail)
-    # on the remote incast port. Their arbitration clocks overlap.
+        # Bound by continuous service and the final arriving wave.
+        # Several hosts can deliver identical waves into one rail.
+        tx = fanin * proxy.head
+        return max(pieces * tx, waves * head + (last + 1) * tx)
+
+    skew = hosts - 1 if direct else hosts * sources - 1
+    indirect = proxy.duration + skew * injection + merged(sources) - merged(1)
     local_wait = 0
-    if local.hops > 1 and g - 1 > local.lanes:
-        local_wait = max(0, c.switchArbInterval - (g - 1) * max(head, proxy.head))
+    if not direct and sources > local.lanes:
+        local_wait = max(0, c.switchArbInterval - sources * max(head, proxy.head))
     if flat_protocol:
         # A flat exchange shares the GPU port with the earlier local
         # destinations. Hierarchical AllToAll drains these separately.
-        direct = local.train(wire_bytes(c, size, flat_protocol))
-        indirect += direct.service * (g - 1 if local.hops > 1 else 1)
+        prior = local.train(wire_bytes(c, size, flat_protocol))
+        indirect += prior.service * (1 if direct else sources)
     if c.interNodeTopology == "fullmesh":
-        return max(indirect + local_wait, burst.duration + (g - 1) * burst.service)
-    # Each rail egress drains all other nodes in sequence.
-    preceding = (n - 2) * (g - 1)
-    link = burst.duration + (preceding + (n - 1) * g - 1) * burst.service
-    # Earlier hosts can still occupy the source rail when this transfer
-    # reaches the proxy. Only the portion exposed after local injection
-    # is additional to the queuing on the destination rail.
-    lead = (n - 2) * (1 if local.hops == 1 else g - 1) * injection
-    pending = max(0, preceding * burst.service - lead)
-    rail_wait = max(0, c.switchArbInterval - (preceding + 1) * burst.service) if n > 2 else 0
-    return max(link, indirect + pending + preceding * burst.service + max(local_wait, rail_wait))
+        return max(indirect + local_wait, burst.duration + sources * burst.service)
+
+    # Same-ordinal traffic issues first on the NIC. The rail egress can
+    # be busy from its arrival, or wait for the first forwarded packet.
+    # Proxies preserve their local fragmentation into the next hop.
+    service = proxy.pieces * proxy.head if direct else burst.service
+    earlier = (hosts - 1) * sources
+    backlog = earlier * service
+    if direct and burst.pieces > 1:
+        backlog -= _rail_overlap(hosts, sources, lanes, proxy.pieces) * proxy.head
+    forwarded = hosts * sources * service
+    arrival = burst.duration + 2 * (hosts - 1) * burst.service
+    flight = burst.flight - burst.head + proxy.head if direct else burst.flight
+    link = max(arrival, flight + hosts * burst.service + backlog) + forwarded
+
+    # With a slower local fabric, the sink can drain between waves.
+    # Charge the fan-in actually exposed after the last local injection.
+    lead = (hosts - 1) * (1 if direct else sources) * injection
+    pending = max(0, backlog - lead)
+    rail_wait = max(0, c.switchArbInterval - (earlier + 1) * burst.service) if hosts > 1 else 0
+    drain = merged(sources, hosts) - merged(sources)
+    return max(link, indirect + pending + drain + max(local_wait, rail_wait))
 
 
 def _ring_origin(path, train, peers, hops, phase):
@@ -350,6 +377,21 @@ def remote_exchange(c, size, all_peers, *, flat_protocol=None):
             drain = (n - 2) * g * burst.service
         else:
             drain = (n - 2) * burst.head + max(0, n - 1 - g) * (burst.service - burst.head)
+            # One extra byte can move a source to a different ns tick.
+            # When a partially enlarged group precedes the last host,
+            # that group's own host skips it. Its ordinal order differs
+            # from the other senders, freeing one receive cycle at fan-in.
+            rem = c.dataSize % c.ranks
+            if (
+                n > 2
+                and c.collective in ("allreduce", "reducescatter")
+                and rem % g
+                and rem < (n - 1) * g
+                and size > 1
+                and path.train(wire_bytes(c, size - 1, c.interNodeFabricType)).service
+                != burst.service
+            ):
+                drain -= burst.head
         # With one NIC the destination switch sees a simultaneous fan-in.
         # Otherwise the first shared port is the source host's trunk.
         elapsed = burst.head + (offset * burst.service if g > 1 else 0)

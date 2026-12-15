@@ -204,6 +204,14 @@ ordinal modulo the spine count. A shared host trunk can interleave packets
 for several receiving GPUs. The schedule carries the first packet times
 through to the receiver to account for cut-through overlap.
 
+For dense AllToAll, the proxy forwards fragments as they arrive. The last
+rail receiver may drain its queue between local waves. The estimate takes
+the later of continuous transmission and the final arriving wave. Uneven
+stripes can give a shorter local lane a head start on the next host. The
+model averages the ordering of arrivals on a tied clock tick. In a shared
+host exchange, a partial group of larger shards can instead separate ranks
+by a tick, changing the last receiver's queue by a whole packet time.
+
 ## PCIe estimates
 
 ```bash

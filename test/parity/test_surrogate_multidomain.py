@@ -1005,3 +1005,56 @@ def test_staging_pool_and_shared_uplinks(layout, pool):
         interNodeStartup=1,
     )
     compare({**flags, **layout}, limit=0.10)
+
+
+@pytest.mark.parametrize(
+    "local,nodes,gpus,lanes,rate,remote,chunk,size",
+    [
+        ("switched", 4, 2, 8, 225, 800, 1 << 17, 104425969),
+        ("fullmesh", 2, 4, 1, 160, 800, 1 << 16, 7943048),
+        ("fullmesh", 8, 4, 2, 225, 200, 1 << 20, 89631008),
+        ("fullmesh", 4, 3, 2, 160, 800, 1 << 17, 45512172),
+    ],
+)
+def test_rail_receivers_drain_between_forwarded_waves(
+    local, nodes, gpus, lanes, rate, remote, chunk, size
+):
+    flags = dict(
+        HIER,
+        collective="alltoall",
+        numNodes=nodes,
+        gpusPerNode=gpus,
+        intraNodeTopology=local,
+        interNodeTopology="rail",
+        linksPerGpu=lanes,
+        numLanes=lanes,
+        bandwidth=rate,
+        latency=510,
+        interNodeBandwidth=remote,
+        bulkChunkSize=chunk,
+        dataSize=size,
+        startupDelay=1,
+        interNodeStartup=1,
+    )
+    compare(flags, limit=0.02)
+
+
+@pytest.mark.parametrize("remainder", [0, 1, 2, 3, 5, 6, 7])
+def test_partial_group_changes_host_trunk_arrival_order(remainder):
+    flags = dict(
+        HIER,
+        collective="reducescatter",
+        numNodes=4,
+        gpusPerNode=2,
+        intraNodeTopology="switched",
+        linksPerGpu=1,
+        numLanes=4,
+        bandwidth=400,
+        latency=510,
+        interNodeBandwidth=100,
+        bulkChunkSize=1 << 20,
+        dataSize=2464880 + remainder,
+        startupDelay=1,
+        interNodeStartup=1,
+    )
+    compare(flags, limit=0.01)
