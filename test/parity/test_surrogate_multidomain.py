@@ -228,6 +228,37 @@ def compare(flags, limit=0.05):
             rdmaDataPath="host",
             dataSize=524288,
         ),
+        # A short tail after each 64 KiB chunk. Reads that wait for
+        # previous H2D copies leave room for other ports' writes.
+        dict(
+            HIER,
+            collective="alltoall",
+            gpusPerNode=8,
+            interNodeTopology="tor",
+            interNodeLatency=250,
+            interNodeBandwidth=200,
+            startupDelay=1,
+            interNodeStartup=1,
+            rdmaSubmission="detailed",
+            rdmaInitiator="cpu",
+            rdmaDataPath="staged",
+            pcieModel="tlp",
+            dataSize=16 * (72 << 10),
+        ),
+        # The shared trunk drains synchronized refills from all four NICs.
+        dict(
+            HIER,
+            collective="allgather",
+            interNodeBandwidth=200,
+            startupDelay=1,
+            interNodeStartup=1,
+            rdmaSubmission="detailed",
+            rdmaInitiator="gpu",
+            rdmaDataPath="staged",
+            pcieModel="tlp",
+            pcieGeneration=5,
+            dataSize=1 << 20,
+        ),
         dict(
             HIER,
             collective="allreduce",

@@ -249,7 +249,12 @@ class StagedExchange:
         heappush(self.events, (done, _ACK, src, k))
         start = max(done, self.deliver[dst], self.dma[dst])
         if self.shared:
-            self.up[host] = max(start, self.up[host]) + w.requests
+            # A future H2D read does not reserve the whole upstream link
+            # while its requester waits for an earlier download. The
+            # other ports can each drain a queue of posted writes in the
+            # gap. Keep the original earliest start for the actual copy.
+            overlap = (self.c.gpusPerNode - 1) * self.queue_ns
+            self.up[host] = max(start - overlap, self.up[host]) + w.requests
             start = self._down(start, host, w.download + self.control[w.size], w)
         self.deliver[dst] = start + w.download
         occupied.append((start + w.h2d, w.size))
@@ -277,6 +282,47 @@ class StagedExchange:
             delay = min(self.queue_ns, spill * w.upload) + min(self.queue_ns, spill * w.source)
             drain = max(drain, round((concurrent - 1) * delay))
         return ports * drain
+
+    def _trunk_train(self):
+        """Estimate a synchronized refill train on a single host pair.
+
+        When all NICs share one trunk, the switch interleaves their MTUs.
+        Scheduling whole WRs can retire the first rank too early and let
+        it start the next batch before the trunk has drained. Estimate
+        the wire plus exposed refill time independently of the PCIe path.
+        With several remote hosts, their trunks progress independently.
+        """
+        if (
+            not self.shared
+            or self.fits
+            or self.c.numNodes != 2
+            or self.c.interNodeTopology != "host"
+        ):
+            return 0
+        g = self.c.gpusPerNode
+        work = self.sequence[0]
+        first = work[0][1]
+        pool = self.c.rdmaStagingBufferBytes
+        available = pool
+        batch = 0
+        for _, w in work:
+            if w.size > available:
+                break
+            available -= w.size
+            batch += w.upload
+        # GPU doorbells follow the queued uploads. A CPU can submit
+        # after the first copy and subsequently overlap the refill with
+        # the remaining ranks (mean position in the service order).
+        launch = refill = g * batch
+        if self.c.rdmaInitiator == "cpu":
+            launch = g * first.upload
+            refill = (g + 1) * first.upload // 2
+        fill = first.submit + first.d2h - first.upload + first.fill
+        wire = g * sum(w.wire for _, w in work)
+        # Limit exposed refill to an upload batch and the first WR on
+        # the trunk. Later responses can overlap the next upload.
+        turns = (self.total - 1) // pool
+        return launch + fill + wire + turns * min(g * batch + first.wire, refill + fill)
 
     def run(self):
         """Return data-ready time, CQ tail and wait for the next phase's first WR."""
@@ -308,8 +354,10 @@ class StagedExchange:
                 ack = max(now, tx, self.trunk[dst // g, src // g], self.rx[src]) + w.ack
                 heappush(self.events, (ack, _RELEASE, src, k))
                 self.quiet = max(self.quiet, ack)
-        return (
-            self.ready + self._queue_drain(),
-            max(0, self.quiet - self.ready),
-            max(0, self.reuse - self.ready),
-        )
+        drain = self._queue_drain()
+        trunk = self._trunk_train()
+        ready = max(self.ready + drain, trunk)
+        quiet = self.quiet + drain
+        if trunk:
+            quiet = max(quiet, trunk + self.sequence[0][-1][1].ack)
+        return ready, max(0, quiet - ready), max(0, self.reuse + drain - ready)
