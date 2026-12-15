@@ -283,6 +283,94 @@ def test_against_packet_time(flags):
     compare(flags)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        # Short copies can overlap their flight. Batch completion depends on
+        # the copy cadence as well as the WQE producer.
+        dict(
+            rdmaOperation="write_imm",
+            interNodeTopology="fullmesh",
+            interNodeLatency=250,
+            p2pIterations=4,
+            pcieGeneration=3,
+            pcieLanes=4,
+            pcieMps=128,
+            pcieMrrs=1024,
+            pcieTags=4,
+            dataSize=104,
+        ),
+        dict(
+            rdmaOperation="send_imm",
+            interNodeTopology="fullmesh",
+            interNodeLatency=250,
+            interNodeBandwidth=100,
+            p2pIterations=4,
+            rdmaDoorbellBatch=4,
+            pcieMrrs=256,
+            pcieTags=16,
+            dataSize=130,
+        ),
+        # Two slots, repeated refills. A GPU doorbell can be blocked again
+        # after the initial D2H burst.
+        dict(
+            rdmaOperation="send_imm",
+            interNodeTopology="host",
+            interNodeLatency=950,
+            interNodeBandwidth=800,
+            p2pIterations=2,
+            rdmaDoorbellBatch=4,
+            pcieTopology="root",
+            pcieGeneration=5,
+            pcieLanes=4,
+            pcieMps=128,
+            pcieMrrs=1024,
+            pcieRcb=64,
+            pcieTags=16,
+            dataSize=745355,
+        ),
+        # More read requests than posted writes on a shared root port.
+        dict(
+            rdmaOperation="read",
+            interNodeLatency=250,
+            interNodeBandwidth=800,
+            rdmaInitiator="cpu",
+            rdmaStagingChunkBytes=32768,
+            pcieLanes=4,
+            pcieMps=512,
+            pcieMrrs=128,
+            pcieTags=16,
+            dataSize=631178,
+        ),
+        dict(
+            rdmaOperation="put_signal",
+            interNodeTopology="fullmesh",
+            interNodeLatency=950,
+            p2pIterations=4,
+            rdmaStagingChunkBytes=16384,
+            pcieTopology="root",
+            pcieMrrs=128,
+            dataSize=137231,
+        ),
+    ],
+)
+def test_staged_native_train(options):
+    flags = dict(
+        RDMA,
+        rdmaDataPath="staged",
+        rdmaDmaReadNs=35,
+        rdmaDmaWriteNs=45,
+        rdmaGpuWqeBuildNs=60,
+        rdmaGpuPollNs=40,
+        rdmaCpuHandoffNs=350,
+        rdmaCpuWqeBuildNs=150,
+        rdmaCpuPollNs=90,
+        rdmaReadServiceNs=40,
+        rdmaAtomicServiceNs=130,
+    )
+    compare({**flags, **options})
+
+
 @pytest.mark.parametrize("interval", [1, 100, 225])
 def test_switch_queues_wait_for_arbitration(interval):
     compare(

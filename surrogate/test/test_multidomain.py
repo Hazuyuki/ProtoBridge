@@ -273,6 +273,24 @@ def test_staging_slots_and_partial_requests():
     assert model.predict(65536, rdmaOperation="put_signal") > model.predict(65536)
 
 
+@pytest.mark.parametrize("operation", ["read", "send_imm"])
+def test_native_staging_pool_tracks_actual_bytes(operation):
+    model = Surrogate(
+        **RDMA,
+        rdmaDataPath="staged",
+        rdmaOperation=operation,
+        rdmaStagingChunkBytes=16384,
+        p2pIterations=4,
+    )
+    # Four 4097-byte transfers exceed a 16 KiB pool by just four bytes.
+    small = model.estimate(4097, rdmaStagingBufferBytes=16384)
+    fits = model.estimate(4097, rdmaStagingBufferBytes=16388)
+    large = model.estimate(4097, rdmaStagingBufferBytes=65536)
+    assert small.total_ns > fits.total_ns == large.total_ns
+    assert large.total_ns < 4 * model.estimate(4097, p2pIterations=1).total_ns
+    assert model.estimate(4097, rdmaQueueDepth=1).total_ns > large.total_ns
+
+
 def test_staging_pool_is_carried_across_phases():
     model = Surrogate(
         algorithm="hierarchical",

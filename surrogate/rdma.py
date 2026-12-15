@@ -6,7 +6,8 @@ is evaluated using its fill, slowest resource and outstanding window. No
 ns-3 runtime, traces or per-packet event queue are needed.
 """
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 
 from .fabric import ceildiv, ns, remote_path, wire_bytes
 from .pcie import PcieTransfer, pcie_transfer
@@ -33,9 +34,8 @@ def _dma(c, read, size, offset, host):
     return PcieTransfer(service, service)
 
 
-def _copy(c, size, to_gpu):
-    if c.rdmaDataPath != "staged":
-        return 0
+def _copy_train(c, size, to_gpu):
+    """Copy engines and the PCIe path progress concurrently."""
     latency = c.rdmaH2dNs if to_gpu else c.rdmaD2hNs
     src = c.rdmaHostReadGbps if to_gpu else c.rdmaHbmReadGbps
     dst = c.rdmaHbmWriteGbps if to_gpu else c.rdmaHostWriteGbps
@@ -43,13 +43,23 @@ def _copy(c, size, to_gpu):
     if c.pcieModel == "tlp":
         copy = pcie_transfer(
             c, "read" if to_gpu else "write", size, host=True, source_gbps=src, destination_gbps=dst
-        ).duration_ns
-    else:
-        copy = max(ns(size, src), ns(size, dst))
-    return max(copy, engine) + latency
+        )
+        return replace(
+            copy,
+            duration_ns=max(copy.duration_ns, engine) + latency,
+            service_ns=max(copy.service_ns, engine),
+        )
+    service = max(engine, ns(size, src), ns(size, dst))
+    return PcieTransfer(service + latency, service)
 
 
-def _submission(c, count):
+def _copy(c, size, to_gpu):
+    if c.rdmaDataPath != "staged":
+        return 0
+    return _copy_train(c, size, to_gpu).duration_ns
+
+
+def _submission(c, count, *, stage_gap=None):
     """Producer, publication, doorbell, WQE fetch and CQ observation."""
     cpu = c.rdmaInitiator == "cpu"
     build = c.rdmaCpuWqeBuildNs if cpu else c.rdmaGpuWqeBuildNs
@@ -62,8 +72,10 @@ def _submission(c, count):
     timeout = 0
     if c.rdmaDoorbellBatch > 1:
         timeout = c.rdmaBatchTimeoutNs
-        if count >= qps * c.rdmaDoorbellBatch and c.rdmaDataPath != "staged":
-            tick = max(ceildiv(build * qps, workers), publish)
+        if count >= qps * c.rdmaDoorbellBatch and (
+            c.rdmaDataPath != "staged" or stage_gap is not None
+        ):
+            tick = max(ceildiv(build * qps, workers), publish, stage_gap or 0)
             timeout = min(timeout, tick * (c.rdmaDoorbellBatch - 1))
     cq = c.rdmaCqWriteNs + poll
     if c.pcieModel == "tlp":
@@ -194,10 +206,19 @@ def _payload(c, size, native, read):
     return Flow(tuple(stages), 0, service, network, source, sink, tx)
 
 
-def _work(c, size, op, count):
+def _outstanding(c, op, qps):
+    slots = c.rdmaQueueDepth * qps
+    if op in ("signal", "fetch_add", "compare_swap", "read"):
+        slots = min(slots, c.rdmaMaxReadAtomic * qps, c.rdmaResponderDepth)
+    if op in ("send", "send_imm", "write_imm"):
+        slots = min(slots, c.rdmaReceiveQueueDepth)
+    return slots
+
+
+def _work(c, size, op, count, *, submission=None):
     native = c.collective == "rdma"
     read = op == "read"
-    start, cq, gap, qps = _submission(c, count)
+    start, cq, gap, qps = submission or _submission(c, count)
     signal = op == "signal"
     atomic = signal or op in ("fetch_add", "compare_swap")
     if atomic:
@@ -244,11 +265,8 @@ def _work(c, size, op, count):
             payload.sink,
             payload.first_tx,
         )
-    slots = c.rdmaQueueDepth * qps
-    if atomic or read:
-        slots = min(slots, c.rdmaMaxReadAtomic * qps, c.rdmaResponderDepth)
+    slots = _outstanding(c, op, qps)
     if op in ("send", "send_imm", "write_imm"):
-        slots = min(slots, c.rdmaReceiveQueueDepth)
         if c.rdmaReceivePostNs or c.rdmaReceivePostDelayNs:
             # A receive must be posted before its first fragment is matched.
             # Check both ends of the pre-posted train. Receiver-not-ready
@@ -369,11 +387,136 @@ def _staged_incast(c, flow, peers):
     return max(drain, sender, flow.completion)
 
 
+@dataclass(frozen=True)
+class _StagedChunk:
+    size: int
+    upload: PcieTransfer
+    download: PcieTransfer
+    pipeline_ns: int
+    service_ns: int
+
+
+def _native_chunk(c, size, flow, setup):
+    """One chunk of a staged native operation, including a partial last WR."""
+    upload = _copy_train(c, size, False)
+    download = _copy_train(c, size, True)
+    pipeline = flow.ready - setup - upload.duration_ns - download.duration_ns
+    service = max(flow.network, flow.source, flow.sink)
+    if c.pcieTopology == "switch":
+        # The NIC's MRds share the switch-to-root port with GPU D2H
+        # writes. At the receiver the corresponding pair is H2D and NIC
+        # writes. PumpPort rotates the non-posted and posted classes.
+        # While both queues are backlogged one MWr can hide one MRd.
+        writes, reads = upload.write_tlps, download.read_requests
+        upstream = max(upload.service_ns, flow.sink)
+        downstream = max(download.service_ns, flow.source)
+        serialized = round(min(upstream, downstream) * max(0, reads - writes) / reads)
+        requests = reads * max(1, ns(24, c.pcie_rate))
+        service = max(service, upstream + requests, downstream + serialized)
+    return _StagedChunk(size, upload, download, pipeline, service)
+
+
+def _native_staged(c, op, chunk, pieces):
+    """Pipeline WQEs, with FIFO staging allocation and posted-write ordering.
+
+    Per-request service can overlap the flight of earlier requests. Reuse
+    depends on actual bytes released, especially when the same application
+    issues multiple messages ending in a much shorter chunk.
+    """
+    read = op == "read"
+    gpu = c.rdmaInitiator == "gpu"
+    count = pieces * c.p2pIterations
+    cadence = 0 if read else _copy_train(c, chunk, False).service_ns
+    submission = _submission(c, count, stage_gap=cadence)
+    start, cq, gap, qps = submission
+    limit = _outstanding(c, op, qps)
+    first, _ = _work(c, chunk, op, count, submission=submission)
+    setup = start + (_control(c, 16) if read else 0)
+    requests = [_native_chunk(c, chunk, first, setup)] * pieces
+    if c.dataSize % chunk:
+        size = c.dataSize % chunk
+        last, _ = _work(c, size, op, count, submission=submission)
+        requests[-1] = _native_chunk(c, size, last, setup)
+    requests *= c.p2pIterations
+    handoff = 0 if gpu else c.rdmaCpuHandoffNs
+    publish = c.rdmaGpuWqeBuildNs + c.rdmaGpuPublishNs
+    if c.rdmaDoorbellBatch > 1:
+        publish += c.rdmaBatchTimeoutNs
+    # Reads stage at the responder after the request arrives. For writes
+    # the source can start staging as soon as the producer hands off work.
+    available = setup if read else handoff
+    recycling = _control(c) if read else first.ack
+    uploaded = []
+    release = deque()
+    used = upload = issue = pipeline = download = ready = released = 0
+
+    def reserve(deadline=None):
+        """Admit one copy or all copies issued by the given deadline."""
+        nonlocal available, used, upload, released
+        while len(uploaded) < count:
+            w = requests[len(uploaded)]
+            while used + w.size > c.rdmaStagingBufferBytes or len(uploaded) - released >= limit:
+                if not release or (deadline is not None and release[0][0] > deadline):
+                    return
+                available, amount = release.popleft()
+                released += 1
+                used -= amount
+            used += w.size
+            upload = max(upload, available) + w.upload.service_ns
+            uploaded.append(upload + w.upload.duration_ns - w.upload.service_ns)
+            if deadline is None:
+                return
+
+    for i, w in enumerate(requests):
+        if len(uploaded) == i:
+            reserve()
+        begin = uploaded[i]
+        if op == "put_signal" and i and i % pieces == 0:
+            # Staging runs ahead. Publishing the next data WQE waits for
+            # the previous payload ACK and the producer's signal WQE.
+            begin = max(begin, ready + first.ack - cq + gap)
+        if not read:
+            if gpu:
+                # The doorbell cannot pass D2H writes already issued by
+                # this GPU. Re-evaluate this on each staging pool refill.
+                deadline = begin + publish
+                reserve(deadline)
+                begin += max(0, uploaded[-1] - deadline)
+            begin += start - handoff
+        begin = max(issue, begin)
+        issue = begin + gap
+        begin = max(begin, pipeline)
+        pipeline = begin + w.service_ns
+        download = max(download, begin + w.pipeline_ns) + w.download.service_ns
+        ready = download + w.download.duration_ns - w.download.service_ns
+        release.append((ready + recycling, w.size))
+
+    yield from first.stages
+    yield Stage("remaining work requests", "rdma", ready - first.ready)
+    if op == "put_signal":
+        signal = batch(c, 8, 1, "signal").completion - handoff
+        yield Stage("fenced signal", "rdma", max(first.ack, first.ack - cq + signal))
+    elif first.ack:
+        yield Stage("completion", "rdma", first.ack)
+
+
 def transfer(c):
     """Detailed remote P2P, native RDMA operations and root traffic patterns."""
     op = c.rdmaOperation if c.collective == "rdma" else "write"
     peers = (c.numNodes - 1) * c.gpusPerNode
     count = c.p2pIterations * (peers if c.collective == "fanout" else 1)
+    if (
+        c.collective == "rdma"
+        and c.rdmaDataPath == "staged"
+        and c.pcieModel == "tlp"
+        and c.rdmaCqModeration == 1
+        and op not in ("signal", "fetch_add", "compare_swap")
+    ):
+        chunk = min(c.rdmaStagingChunkBytes, c.dataSize)
+        pieces = ceildiv(c.dataSize, chunk)
+        if 1 < pieces * count <= MAX_REQUESTS:
+            yield from _native_staged(c, op, chunk, pieces)
+            return
     flow = batch(c, c.dataSize, 1 if op == "put_signal" else count, op)
     yield from flow.stages
     if c.collective == "incast" and peers > 1:
