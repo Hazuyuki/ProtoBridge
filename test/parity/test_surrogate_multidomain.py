@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Fast, parameter-matched ns-3 checks for the schedule-based surrogate."""
+
+import sys
+
+import pytest
+from test_ibgda import ROOT, pytestmark, run  # noqa: F401
+
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "examples" / "gpu-cluster"))
+
+import calibrate_striped_pcie as stripes  # noqa: E402
+import validate_surrogate as validation  # noqa: E402
+
+from surrogate import Scenario, Surrogate, pcie_hierarchy  # noqa: E402
+
+SCALEUP = dict(topology="switched", numGpus=8, linksPerGpu=4, startupDelay=1)
+SCALEOUT = dict(numNodes=4, gpusPerNode=1, interNodeLatency=1000, interNodeBandwidth=200)
+HIER = dict(
+    algorithm="hierarchical",
+    numNodes=2,
+    gpusPerNode=4,
+    interNodeTopology="host",
+    interNodeLatency=950,
+)
+RDMA = dict(
+    numNodes=2,
+    gpusPerNode=1,
+    collective="rdma",
+    algorithm="p2p",
+    interNodeTopology="tor",
+    interNodeLatency=1000,
+    rdmaSubmission="detailed",
+    pcieModel="tlp",
+)
+
+
+def compare(flags, limit=0.05):
+    expected = Surrogate(**flags).estimate()
+    fields = run(*(f"--{k}={v}" for k, v in flags.items()))
+    assert int(fields["switchDroppedPackets"]) == int(fields["retransmittedPackets"]) == 0
+    ns = int(fields["simTimeNs"])
+    assert ns > 0
+    assert all(0 <= s.startup_ns <= s.duration_ns for s in expected.stages)
+    assert abs(expected.total_ns / ns - 1) <= limit, (flags, expected, ns)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        dict(SCALEUP, algorithm="ring", dataSize=4096),
+        dict(
+            SCALEUP,
+            topology="ring",
+            algorithm="tree",
+            numLanes=4,
+            numGpus=4,
+            bandwidth=800,
+            latency=510,
+            bulkChunkSize=1048576,
+            dataSize=3130527,
+        ),
+        dict(SCALEUP, topology="ring", algorithm="fullmesh", numLanes=2, dataSize=8 << 20),
+        dict(
+            SCALEUP,
+            topology="ring",
+            ringProgress="slice",
+            forceProtocol=3,
+            bulkChunkSize=131072,
+            numLanes=2,
+            latency=360,
+            bandwidth=160,
+            dataSize=4925275,
+        ),
+        dict(SCALEOUT, interNodeTopology="ring", collective="fanout", dataSize=1048576),
+        dict(
+            SCALEOUT,
+            interNodeTopology="ring",
+            collective="allgather",
+            algorithm="hierarchical",
+            dataSize=1048576,
+            numNodes=8,
+        ),
+        dict(
+            HIER,
+            numNodes=16,
+            gpusPerNode=8,
+            interNodeTopology="leafspine",
+            interNodeSpines=4,
+            dataSize=1 << 26,
+            linksPerGpu=4,
+        ),
+        dict(
+            HIER,
+            numNodes=8,
+            gpusPerNode=8,
+            interNodeTopology="rail",
+            collective="alltoall",
+            dataSize=1 << 20,
+            linksPerGpu=4,
+        ),
+        dict(
+            RDMA,
+            rdmaOperation="send",
+            rdmaReceivePostNs=15,
+            rdmaReceivePostDelayNs=20,
+            pcieNonPostedDataCredits=0,
+            dataSize=1024,
+        ),
+        dict(SCALEUP, algorithm="tree", dataSize=98304),
+        dict(
+            SCALEUP,
+            topology="switched",
+            numGpus=2,
+            algorithm="tree",
+            linksPerGpu=24,
+            bandwidth=400,
+            latency=360,
+            switchCutThroughDelay=100,
+            dataSize=11137380,
+        ),
+        dict(
+            SCALEUP,
+            topology="switched",
+            numGpus=2,
+            algorithm="tree",
+            linksPerGpu=18,
+            forceProtocol=2,
+            bandwidth=200,
+            latency=200,
+            dataSize=8056865,
+        ),
+        dict(
+            HIER,
+            collective="allgather",
+            interNodeTopology="tor",
+            interNodeLatency=250,
+            interNodeBandwidth=800,
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+            pcieGeneration=5,
+            pcieTopology="root",
+            rdmaInitiator="cpu",
+            dataSize=1810864,
+        ),
+        dict(SCALEUP, algorithm="tree", forceProtocol=3, treeMaxChannels=8, dataSize=32 << 20),
+        dict(SCALEUP, algorithm="ring", ringProgress="slice", forceProtocol=3, dataSize=24 << 20),
+        dict(SCALEUP, algorithm="sharp", dataSize=32 << 20),
+        dict(SCALEUP, algorithm="nvls", dataSize=32 << 20),
+        dict(SCALEUP, collective="allgather", algorithm="nvls", dataSize=16 << 20),
+        dict(SCALEUP, algorithm="fullmesh", topology="fullmesh", numLanes=4, dataSize=16 << 20),
+        dict(SCALEUP, collective="broadcast", rootRank=3, dataSize=32 << 20),
+        dict(SCALEUP, collective="reduce", rootRank=5, dataSize=64 << 20),
+        dict(SCALEUP, collective="alltoall", p2pChannelsPerPeer=2, dataSize=262144),
+        dict(SCALEUP, collective="alltoall", p2pChannelsPerPeer=2, dataSize=262152),
+        dict(
+            SCALEUP,
+            collective="alltoall",
+            protocolModel="ns3::McclProtocolModel",
+            fabricType="MetaXLink",
+            mcclOptimizationA2A=0,
+            dataSize=8388608,
+        ),
+        dict(
+            SCALEUP,
+            collective="alltoall",
+            protocolModel="ns3::McclProtocolModel",
+            fabricType="MetaXLink",
+            mcclOptimizationA2A=1,
+            mcclAllToAllDispatch="grouped_p2p",
+            dataSize=8388608,
+        ),
+        dict(SCALEOUT, interNodeTopology="tor", collective="incast", dataSize=32768),
+        dict(
+            SCALEOUT,
+            interNodeTopology="host",
+            collective="fanout",
+            interNodeFabricType="ETH",
+            voqDropThreshold=0,
+            dataSize=129311,
+        ),
+        dict(SCALEOUT, interNodeTopology="leafspine", collective="p2p", dataSize=524288),
+        dict(SCALEOUT, interNodeTopology="ring", dataSize=16777216),
+        dict(
+            SCALEOUT,
+            gpusPerNode=4,
+            algorithm="ncclring",
+            ringChannels=4,
+            interNodeTopology="rail",
+            dataSize=64 << 20,
+        ),
+        dict(HIER, collective="allgather", intraNodeAlgorithm="ring", dataSize=3 << 20),
+        dict(HIER, collective="reducescatter", intraNodeTopology="fullmesh", dataSize=16 << 20),
+        dict(
+            HIER,
+            collective="allreduce",
+            interNodeTopology="leafspine",
+            interNodeSpines=2,
+            dataSize=16 << 20,
+        ),
+        dict(HIER, collective="alltoall", numNodes=4, gpusPerNode=8, dataSize=8 << 20),
+        # Slow local proxy, several switch egress lanes, fast private remote links.
+        dict(
+            HIER,
+            collective="alltoall",
+            interNodeTopology="fullmesh",
+            gpusPerNode=8,
+            interNodeBandwidth=800,
+            bandwidth=160,
+            linksPerGpu=8,
+            bulkChunkSize=131072,
+            dataSize=16 << 20,
+        ),
+        dict(HIER, collective="alltoall", interNodeTopology="rail", numNodes=4, dataSize=16 << 20),
+        dict(
+            HIER,
+            collective="allreduce",
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+            rdmaDataPath="gpudirect",
+            dataSize=1 << 20,
+        ),
+        dict(
+            HIER,
+            collective="alltoall",
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+            rdmaDataPath="host",
+            dataSize=524288,
+        ),
+        dict(
+            HIER,
+            collective="allreduce",
+            gpusPerNode=2,
+            interNodeLatency=10000,
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+            rdmaDataPath="staged",
+            dataSize=4 * 123132,
+            rdmaInitiator="cpu",
+        ),
+        dict(
+            HIER,
+            collective="reducescatter",
+            numNodes=4,
+            gpusPerNode=2,
+            interNodeLatency=10000,
+            interNodeBandwidth=800,
+            rdmaSubmission="detailed",
+            pcieTopology="root",
+            pcieModel="tlp",
+            rdmaDataPath="staged",
+            pcieGeneration=5,
+            rdmaInitiator="cpu",
+            dataSize=8 * 96482,
+            startupDelay=1,
+        ),
+        dict(
+            RDMA,
+            pcieModel="bandwidth",
+            rdmaPcieReadGbps=130,
+            rdmaPcieWriteGbps=150,
+            rdmaDoorbellBatch=4,
+            rdmaGpuWqeBuildNs=75,
+            dataSize=1 << 20,
+        ),
+        dict(RDMA, rdmaSubmission="ibgda", dataSize=100031),
+        dict(
+            RDMA,
+            rdmaInitiator="cpu",
+            rdmaDataPath="host",
+            pcieGeneration=3,
+            pcieLanes=8,
+            pcieTags=4,
+            rdmaLocalAddress=4095,
+            rdmaRemoteAddress=7,
+            dataSize=9001,
+        ),
+        dict(RDMA, rdmaDataPath="staged", dataSize=100000, rdmaStagingBufferBytes=131072),
+    ],
+)
+def test_against_packet_time(flags):
+    compare(flags)
+
+
+@pytest.mark.parametrize("interval", [1, 100, 225])
+def test_switch_queues_wait_for_arbitration(interval):
+    compare(
+        dict(
+            SCALEUP,
+            collective="allgather",
+            algorithm="fullmesh",
+            forceProtocol=3,
+            dataSize=8 * 64,
+            switchArbInterval=interval,
+        ),
+        limit=0.005,
+    )
+    compare(
+        dict(
+            HIER,
+            collective="reducescatter",
+            numNodes=3,
+            gpusPerNode=4,
+            intraNodeTopology="fullmesh",
+            interNodeTopology="tor",
+            interNodeStartup=1,
+            startupDelay=1,
+            dataSize=12 * 64,
+            switchArbInterval=interval,
+        ),
+        limit=0.005,
+    )
+
+
+@pytest.mark.parametrize("operation", validation.OPERATIONS)
+def test_native_operations(operation):
+    compare(
+        dict(
+            RDMA,
+            rdmaOperation=operation,
+            rdmaReadServiceNs=200,
+            rdmaAtomicServiceNs=125,
+            pcieGeneration=5,
+            pcieTopology="root",
+            dataSize=8192,
+        )
+    )
+
+
+@pytest.mark.parametrize("flags", list(validation.profile_options()))
+def test_lossless_profile(flags):
+    compare(dict(flags, dataSize=141872))
+
+
+@pytest.mark.parametrize("size", [3, 4096, 65537, 262144])
+@pytest.mark.parametrize(
+    "generation,widths", [(3, (8, 16, 4, 16)), (4, (16, 16, 16, 16)), (5, (4, 8, 16, 2))]
+)
+def test_custom_pcie_transaction_counts_and_time(size, generation, widths):
+    candidates = list((ROOT / "build/src/gpu-cluster/examples").glob("*-custom-pcie-topology*"))
+    if not candidates:
+        pytest.skip("Build the custom-pcie-topology example first")
+    nic, trunk, gpu0, gpu1 = widths
+    flags = dict(
+        bytes=size,
+        generation=generation,
+        switchNs=85,
+        nicLanes=nic,
+        trunkLanes=trunk,
+        gpu0Lanes=gpu0,
+        gpu1Lanes=gpu1,
+    )
+    row = validation.run_case((validation.CHAIN, flags), None, candidates[0], 30)
+    assert row["status"] == "complete", row
+    assert row["abs_error_pct"] < 5, row
+
+
+def mesh_result(flags):
+    candidates = list((ROOT / "build/src/gpu-cluster/examples").glob("*-pcie-exchange*"))
+    if not candidates:
+        pytest.skip("Build the pcie-exchange example first")
+    row = validation.run_case((validation.MESH, flags), None, None, 60, mesh=candidates[0])
+    assert row["status"] == "complete", row
+    assert row["abs_error_pct"] < 5, row
+    return row["ns3_ns"]
+
+
+@pytest.mark.parametrize("op", ["write", "read"])
+@pytest.mark.parametrize("n,g", [(1, 4), (2, 8), (3, 4), (4, 8)])
+def test_pcie_mesh_against_shared_trunks(n, g, op):
+    mesh_result(
+        dict(
+            bytes=4096,
+            operation=op,
+            pattern="alltoall",
+            switches=n,
+            ranksPerSwitch=g,
+            generation=5,
+            switchNs=20,
+            accessLanes=8,
+            trunkLanes=16,
+            mps=256,
+            mrrs=512,
+        )
+    )
+
+
+@pytest.mark.parametrize("size", [4096, 16384, 65536])
+def test_completion_queue_behind_initial_read_burst(size):
+    mesh_result(
+        dict(
+            bytes=size,
+            operation="read",
+            pattern="aligned",
+            switches=2,
+            ranksPerSwitch=8,
+            generation=5,
+            switchNs=40,
+            accessLanes=16,
+            trunkLanes=32,
+            mps=128,
+            mrrs=128,
+        )
+    )
+
+
+@pytest.mark.parametrize("op", validation.COLLECTIVES)
+@pytest.mark.parametrize("transfer", ["write", "read"])
+def test_pcie_hierarchy_against_barrier_separated_packet_runs(op, transfer):
+    # The local phase and PCIe exchange have separate fabrics, with a
+    # barrier in between. Sum their actual packet times independently.
+    n, g, shard = 4, 4, 8192
+    params = dict(
+        numNodes=n,
+        gpusPerNode=g,
+        algorithm="hierarchical",
+        collective=op,
+        intraNodeTopology="fullmesh",
+        pcieGeneration=5,
+        pcieLanes=8,
+        startupDelay=1,
+        startupLL=1,
+        startupLL128=1,
+        startupSIMPLE=1,
+        dataSize=shard * n * g,
+        forceProtocol=3,
+    )
+    result = pcie_hierarchy(Scenario(**params), transfer)
+    locals_ = ("reducescatter", "allgather") if op == "allreduce" else (op,)
+    local_bytes = shard * n * g if op == "allreduce" else shard * g
+    local = 0
+    for phase in locals_:
+        f = run(
+            f"--collective={phase}",
+            "--topology=fullmesh",
+            f"--numGpus={g}",
+            "--algorithm=fullmesh",
+            "--startupDelay=1",
+            "--forceProtocol=3",
+            f"--dataSize={local_bytes}",
+        )
+        local += int(f["simTimeNs"])
+    per_peer = shard * g if op == "allgather" else shard
+    remote = mesh_result(
+        dict(
+            bytes=per_peer,
+            operation=transfer,
+            pattern="alltoall" if op == "alltoall" else "aligned",
+            switches=n,
+            ranksPerSwitch=g,
+            generation=5,
+            switchNs=20,
+            accessLanes=8,
+            trunkLanes=16,
+            mps=256,
+            mrrs=512,
+        )
+    )
+    expected = local + (2 if op == "allreduce" else 1) * remote
+    assert abs(result.total_ns / expected - 1) < 0.05, (result, expected)
+
+
+def test_ordered_stripes_with_notification_barrier():
+    matches = list((ROOT / "build/src/gpu-cluster/examples").glob("*-pcie-exchange*"))
+    if not matches:
+        pytest.skip("Build pcie-exchange first")
+    layout = stripes.StripedLayout(switches=2, ranksPerSwitch=4, roundBytes=4096)
+    rows = [stripes.measure(matches[0], 30, layout, x) for x in layout.anchors]
+    assert all(row["status"] == "complete" and "prediction_ns" not in row for row in rows)
+    curve = stripes.StripedWrites(layout, tuple(row["ns3_ns"] for row in rows))
+    for size in (1536, 4096 + 3072):
+        row = stripes.measure(matches[0], 30, layout, size, curve)
+        assert row["status"] == "complete", row
+        assert row["abs_error_pct"] < 5

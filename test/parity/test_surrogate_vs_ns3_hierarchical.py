@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Surrogate-vs-ns3 anchor for the hierarchical (Su+So) collective.
+"""Live packet anchors for both hierarchical models.
 
 The hierarchical surrogate (``make_h200_hierarchical_theory``) is an
 UNCALIBRATED LOWER BOUND anchored to ns-3, not to real HW: its So term is
@@ -11,15 +11,14 @@ surrogate's predicted latency must be at or below the ns-3 measured latency
 (the analytical bus-bandwidth model omits per-packet credit flow, VOQ
 arbitration, PFC/MTU overhead, and per-phase barrier syncs that ns-3 models).
 
-The band is deliberately LOOSE: ns-3 here runs with DEFAULT fabric params
-(800 GB/s Su, 400 GbE So, ``intraNodeTopology=switched``), while the surrogate
+The legacy band is deliberately loose. The driver uses default fabric parameters
+(800 Gb/s Su, 400 GbE So, ``intraNodeTopology=switched``), while the legacy model
 uses the HW-calibrated Su ring rate + spec-derived So -- so the gap reflects
 both the analytical-vs-packet-level difference AND the Su-fabric mismatch
 (ns-3's hierarchical Su phase runs on the switched fabric, which the
 h200-ring-allreduce.cfg warns is ~6x slower than the calibrated P2P ring the
-surrogate's Su term assumes). A tight, param-matched anchor is deferred
-(uncalibrated-lower-bound scope; would require back-fitting the So
-startup/congestion term to ns-3, i.e. calibration).
+legacy model assumes). The schedule model uses the same configuration as ns-3
+and has a separate, symmetric 1% error bound.
 
 Run:
     python3 -m pytest test/parity/test_surrogate_vs_ns3_hierarchical.py -v
@@ -33,8 +32,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "surrogate", "theory"))
 import whitebox_surrogate_v2 as wb  # noqa: E402
+from surrogate import Surrogate  # noqa: E402
 
 # Declared lower-bound band: the surrogate must sit BELOW ns-3 (it is a lower
 # bound) but not absurdly far below (floor guards against a degenerate model).
@@ -96,9 +97,16 @@ def surrogate_hierarchical(num_nodes):
     return h.predict(DATA_BYTES, "ring", credits=128, collective="allreduce")
 
 
+def schedule_hierarchical(num_nodes):
+    return Surrogate(numNodes=num_nodes, gpusPerNode=GPUS_PER_NODE,
+                     interNodeTopology="host", interNodeFabricType="RoCE",
+                     algorithm="hierarchical", collective="allreduce").predict(DATA_BYTES)
+
+
 def test_surrogate_is_lower_bound_of_ns3():
     for n in NODE_COUNTS:
         ns3_us = run_ns3_hierarchical(n)
+        assert abs(schedule_hierarchical(n) - ns3_us) <= 0.01 * ns3_us
         surr_us = surrogate_hierarchical(n)
         ratio = surr_us / ns3_us
         assert surr_us <= ns3_us, (
@@ -116,13 +124,14 @@ if __name__ == "__main__":
             ns3_us = run_ns3_hierarchical(n)
             surr_us = surrogate_hierarchical(n)
             ratio = surr_us / ns3_us
-            verdict = "PASS" if surr_us <= ns3_us and ratio >= LOWER_BOUND_FLOOR \
+            matched = schedule_hierarchical(n)
+            verdict = "PASS" if (surr_us <= ns3_us and ratio >= LOWER_BOUND_FLOOR
+                                 and abs(matched - ns3_us) <= 0.01 * ns3_us) \
                 else "FAIL"
             if verdict == "FAIL":
                 ok = False
-            print("{}  {}-node  surrogate={:.1f}us  ns3={:.1f}us  "
-                  "ratio={:.2f} (lower bound)".format(
-                      verdict, n, surr_us, ns3_us, ratio))
+            print(f"{verdict}  {n}-node  schedule={matched:.3f}us  ns3={ns3_us:.3f}us  "
+                  f"legacy={surr_us:.3f}us  legacy ratio={ratio:.2f}")
         except Exception as e:  # noqa: BLE001
             ok = False
             print("FAIL  {}-node  {}".format(n, e))

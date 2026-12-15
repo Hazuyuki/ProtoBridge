@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Checks on accuracy reporting, separate from the live packet parity tests."""
+
+import csv
+import json
+import random
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from surrogate import StripedLayout
+
+
+@pytest.fixture
+def scripts(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/gpu-cluster"))
+    import calibrate_striped_pcie
+    import validate_surrogate
+
+    return validate_surrogate, calibrate_striped_pcie
+
+
+def test_validation_matrix_is_reproducible(scripts):
+    validate, _ = scripts
+    runs = list(validate.cases(328, 2))
+    assert runs == list(validate.cases(328, 2))
+    assert runs != list(validate.cases(329, 2))
+    domains = {key for key, _ in runs}
+    assert domains == {
+        "scaleup",
+        "scaleout",
+        "multi-host-ring",
+        "hierarchical",
+        "large-hierarchical",
+        "rdma-bandwidth",
+        "rdma-tlp",
+        "hierarchical-rdma",
+        "profiles",
+        "pcie-chain",
+        "pcie-mesh",
+    }
+    # Every input can be predicted with only the data present before the packet run.
+    for domain, flags in runs:
+        assert "simTimeNs" not in flags and "completedNs" not in flags
+        assert validate.predict(domain, flags)[0] > 0
+
+
+def test_summary_uses_nearest_rank_and_rejects_missing_rows(scripts):
+    validate, _ = scripts
+    rows = [
+        dict(status="complete", abs_error_pct=v, prediction_wall_ns=2400, ns3_wall_ns=13000000)
+        for v in [0] * 18 + [10, 30]
+    ]
+    stats = validate.summarize(rows, 2, 10)
+    assert stats["passed"]
+    assert (stats["mape_pct"], stats["p95_pct"], stats["max_pct"]) == (2, 10, 30)
+    assert stats["above_10_percent_count"] == 1
+    assert stats["median_prediction_wall_us"] == 2.4
+    assert stats["median_ns3_wall_ms"] == 13
+    assert not validate.summarize(rows, 2, 9)["passed"]
+    assert not validate.summarize(rows, 1, 10)["passed"]
+    assert not validate.summarize([], 5, 10)["passed"]
+    rows.append(dict(status="failed"))
+    stats = validate.summarize(rows, 5, 10)
+    assert not stats["passed"] and stats["failures"] == 1 and stats["measured"] == 20
+
+
+@pytest.mark.parametrize(
+    "output,reason",
+    [
+        ("status=incomplete\nsimTimeNs=1", "status=incomplete"),
+        ("status=complete\nsimTimeNs=0", "Invalid duration"),
+        ("status=complete\nsimTimeNs=20\nswitchVoqDrops=1", "Packet loss"),
+        ("status=complete\nsimTimeNs=20\nswitchDroppedPackets=2", "Packet loss"),
+        ("status=complete\nsimTimeNs=20\nretransmittedPackets=3", "retransmission"),
+        (None, "timed out"),
+    ],
+)
+def test_bad_references_remain_in_report(monkeypatch, scripts, output, reason, tmp_path):
+    validate, _ = scripts
+
+    def run(args, **kwargs):
+        if output is None:
+            raise subprocess.TimeoutExpired(args, 1)
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    row = validate.run_case(("scaleup", {"numGpus": 8}), "sim", None, 1)
+    assert row["status"] == "failed" and reason in row["failure"]
+    assert not validate.summarize([row], 100, 100)["passed"]
+    validate.write_points(tmp_path / "points.csv", [row])
+    with (tmp_path / "points.csv").open() as stream:
+        point = next(csv.DictReader(stream))
+    assert point["failure"] == row["failure"]
+    assert json.loads(point["flags"]) == {"numGpus": 8}
+
+
+def test_wrong_packet_count_fails_even_with_zero_error(monkeypatch, scripts):
+    validate, _ = scripts
+
+    def run(args, **kwargs):
+        assert args[0] == "example"
+        return subprocess.CompletedProcess(
+            args, 0, stdout="status=complete\ncompletedNs=50\ntlpHops=5"
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    row = validate.run_case(
+        (validate.MESH, {}), None, None, 1, "example", predictor=lambda *args: (50, {"tlpHops": 8})
+    )
+    assert row["abs_error_pct"] == 0
+    assert row["status"] == "failed" and "tlpHops mismatch" in row["failure"]
+    assert not validate.summarize([row], 5, 10)["passed"]
+
+
+def test_unseen_sizes_and_tails_exclude_calibration_points(scripts):
+    _, striped = scripts
+    for layout in [*striped.layouts(), StripedLayout(roundBytes=512 * 39)]:
+        sizes = list(striped.holdout(layout, 16, random.Random(17)))
+        tails = {size % layout.roundBytes for size in sizes}
+        assert len(tails) == 16 and 0 not in tails and tails.isdisjoint(layout.anchors)
+        assert sum(size > layout.roundBytes for size in sizes) == 4
+        assert all(size % layout.stripeBytes == 0 for size in sizes)
+    with pytest.raises(ValueError, match="unseen tails"):
+        list(striped.holdout(StripedLayout(roundBytes=2048), 2, random.Random(17)))
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_pcie_composition_uses_only_completed_packet_phases(monkeypatch, scripts, drop):
+    validate, _ = scripts
+    case = next(validate.composed_cases(15, 1))
+    phases = list(validate.packet_phases(case[1]))
+    assert [domain for domain, _ in phases] == ["local", validate.MESH, validate.MESH, "local"]
+    count = 0
+
+    def run(args, **kwargs):
+        nonlocal count
+        domain, flags = phases[count]
+        count += 1
+        if domain == validate.MESH:
+            assert args[0] == "mesh"
+            _, counts = validate.predict(validate.MESH, flags)
+            output = "completedNs=900\n" + "\n".join(f"{k}={v}" for k, v in counts.items())
+        else:
+            assert args[0] == "sim"
+            output = "simTimeNs=350\nswitchVoqDrops=" + str(int(drop and count == 4))
+        return subprocess.CompletedProcess(args, 0, stdout="status=complete\n" + output)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    row = validate.run_case(case, "sim", None, 30, "mesh")
+    assert len(json.loads(row["components"])) == count == 4
+    if drop:
+        assert row["status"] == "failed" and "ns3_ns" not in row
+    else:
+        assert row["status"] == "complete" and row["ns3_ns"] == 2500
