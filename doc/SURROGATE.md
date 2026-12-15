@@ -200,8 +200,24 @@ outgoing read requests can contend on one PCIe port. The estimate of
 this wait depends on the read window, direction and active channels.
 In particular, a host switch can carry all the channels through one
 root link. For GPUDirect the traffic can stay on separate edge ports.
-The largest uncertainty comes from the ordering of simultaneous
-bidirectional DMA with a small number of tags.
+
+In a multi-channel `ncclring` with TLP service, the model schedules
+groups of outgoing reads alongside incoming writes. A request needs
+space, a tag and a byte reservation. Writes can take newly available
+slots before a blocked read. A read already in the queue waits for
+older writes, then competes with newer ones. Descriptors fetched from
+the payload memory share the response path. At a host root, waiting
+for one full response port can delay another port.
+
+The model groups reads within each network fragment. A prediction
+resolves up to 16,384 payload grants and 16,384 local steps on the
+representative host. It uses whole transfers if this budget cannot
+accommodate the required windows, a descriptor needs several reads,
+or a remote transmit window would split the transfer. Host memory
+behind a shared PCIe switch or with an explicit DRAM rate also uses
+the shared service approximation. Timing is sensitive to the order of
+simultaneous bidirectional DMA. Small queues and tight tag limits can
+still produce large errors.
 
 For staged rings, the model tracks up to 8192 writes at one host and
 256 chunks per boundary crossing. Longer payloads use two shorter
@@ -360,8 +376,8 @@ status even with that setting. A finite estimate cannot certify that a
 switch queue is large enough. The main synthetic traffic sweeps set
 `switchVoqDepth=65536` to avoid overflowing VOQs. See the
 [queue example](CALIBRATION.md#schedule-model-against-ns-3) for the
-impact of a smaller depth. The inter-host ring requires one rank per
-host. Detailed RDMA tree and rooted pipelines are outside this model.
+impact of a smaller depth. The physical topology `interNodeTopology=ring`
+requires one rank per host. Detailed RDMA tree and rooted pipelines are outside this model.
 
 An estimate follows the configured ProtoBridge schedule. It makes no
 claim about which protocol or algorithm a particular library version

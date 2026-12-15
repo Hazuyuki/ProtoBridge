@@ -134,6 +134,81 @@ def test_rotated_ring_shortcuts_preserve_the_complete_schedule(monkeypatch, topo
     assert shortened < calls
 
 
+@pytest.mark.parametrize("tags, window, queue", [(1, 256, 1), (4, 513, 2), (32, 4096, 64)])
+def test_dma_windows_release_every_tag_and_posted_write(monkeypatch, tags, window, queue):
+    from surrogate import ring_ports
+
+    model = Surrogate(
+        **HOSTS,
+        algorithm="ncclring",
+        ringChannels=3,
+        rdmaSubmission="detailed",
+        rdmaQueueDepth=1,
+        rdmaLocalAddress=4093,
+        rdmaRemoteAddress=31,
+        rdmaMtu=2048,
+        pcieModel="tlp",
+        pcieTopology="root",
+        pcieTags=tags,
+        pcieMaxReadBytes=window,
+        pcieQueuePackets=queue,
+        pcieNonPostedHeaderCredits=1,
+        pcieMps=128,
+        pcieMrrs=512,
+        pcieRcb=64,
+    )
+    ports = []
+    init = ring_ports._Port.__init__
+
+    def record(port, *args):
+        init(port, *args)
+        ports.append(port)
+
+    monkeypatch.setattr(ring_ports._Port, "__init__", record)
+    first = model.estimate(24 * 4321)
+    assert len(ports) == 4
+    assert first.total_ns > 0
+    for p in ports:
+        assert p.submitted == p.sent
+        assert not (p.work or p.outstanding or p.pending or p.queued or p.admitted or p.posts)
+        p._fill(first.total_ns)
+        assert p.tags == p.bytes == 0 and not p.windows
+    assert model.estimate(24 * 4321) == first
+
+
+def test_grouping_limits_ring_work_and_uses_bulk_path_for_large_payloads(monkeypatch):
+    from surrogate import ring_ports
+
+    model = Surrogate(
+        **HOSTS,
+        algorithm="ncclring",
+        ringChannels=4,
+        rdmaSubmission="detailed",
+        pcieModel="tlp",
+        pcieTopology="root",
+        pcieMrrs=256,
+        pcieTags=32,
+        rdmaMtu=8192,
+    )
+    original = ring_ports._Port._read
+    work = []
+
+    def read(port, now):
+        _, _, index = port.admitted[0]
+        if index != ring_ports._FETCH:
+            work.append(port.ring.grants[index].tags)
+        original(port, now)
+
+    monkeypatch.setattr(ring_ports._Port, "_read", read)
+    monkeypatch.setattr(ring_ports, "_MAX_GRANTS", 1024)
+    small = model.predict(32 * 12288)
+    assert len(work) <= ring_ports._MAX_GRANTS and max(work) > 1
+    assert sum(work) > ring_ports._MAX_GRANTS
+    work.clear()
+    assert model.predict(1 << 32) > small > 0
+    assert not work
+
+
 def test_staged_ring_limits_the_dependency_graph_for_large_messages(monkeypatch):
     from surrogate import ring_rdma
 

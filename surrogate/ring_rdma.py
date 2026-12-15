@@ -15,6 +15,7 @@ from . import rdma
 from .fabric import Train, ceildiv, local_path, ns, wire_bytes
 from .multiring import RingPorts, mixed_ring
 from .pcie import pcie_transfer
+from .ring_ports import ring_windows
 from .staging import MAX_REQUESTS, MAX_REQUESTS_PER_RANK, _controls
 
 
@@ -129,6 +130,10 @@ def detailed_ring(c, size, local, passes, overhead, channels=1, reverse=True):
 
     flow = rdma.batch(c, size, 1, "write", lanes=lanes)
     relay, back = _relay(c, size, lanes)
+    if not reverse and not staged and channels > 1 and c.pcieModel == "tlp":
+        times = ring_windows(c, size, local, steps, overhead, channels, flow, relay, back, lanes)
+        if times is not None:
+            return times
     ready, ack = flow.ready, flow.ack + back
     service = min(ready, flow.service)
     traffic = 0

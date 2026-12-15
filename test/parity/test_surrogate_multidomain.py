@@ -1167,6 +1167,90 @@ def test_rotating_ring_shares_only_the_network_part_of_the_dma_train():
     )
 
 
+@pytest.mark.parametrize(
+    "channels, topology, queue",
+    [(1, "root", 16), (2, "root", 16), (4, "root", 16), (4, "root", 128), (4, "switch", 16)],
+)
+def test_rotated_channels_contend_with_incoming_writes(channels, topology, queue):
+    # Hold the DMA per channel constant. With multiple channels the NIC
+    # can still have incoming writes when it needs its next read.
+    compare(
+        dict(
+            HIER,
+            algorithm="ncclring",
+            ringChannels=channels,
+            dataSize=51146 * channels * 8,
+            intraNodeTopology="fullmesh",
+            interNodeTopology="fullmesh",
+            interNodeLatency=250,
+            interNodeBandwidth=200,
+            linksPerGpu=18,
+            numLanes=1,
+            bandwidth=800,
+            latency=135,
+            switchCutThroughDelay=100,
+            switchVoqDepth=65536,
+            bulkChunkSize=8388608,
+            rdmaSubmission="detailed",
+            rdmaDataPath="gpudirect",
+            rdmaInitiator="cpu",
+            pcieGeneration=4,
+            pcieLanes=8,
+            pcieModel="tlp",
+            pcieMps=128,
+            pcieMrrs=256,
+            pcieQueuePackets=queue,
+            pcieTags=64,
+            pcieTopology=topology,
+            startupDelay=1,
+            interNodeStartup=1,
+            startupLL=1,
+            startupLL128=1,
+            startupSIMPLE=1,
+        ),
+        limit=0.1,
+    )
+
+
+def test_host_read_responses_wait_for_space_at_the_first_destination():
+    compare(
+        dict(
+            HIER,
+            algorithm="ncclring",
+            gpusPerNode=8,
+            ringChannels=4,
+            dataSize=25131 * 4 * 16,
+            intraNodeTopology="switched",
+            interNodeTopology="rail",
+            interNodeLatency=250,
+            interNodeBandwidth=200,
+            linksPerGpu=4,
+            numLanes=4,
+            bandwidth=800,
+            latency=300,
+            switchCutThroughDelay=100,
+            switchVoqDepth=65536,
+            rdmaSubmission="detailed",
+            rdmaDataPath="host",
+            rdmaInitiator="gpu",
+            rdmaMtu=8192,
+            pcieGeneration=4,
+            pcieLanes=16,
+            pcieModel="tlp",
+            pcieMps=128,
+            pcieMrrs=512,
+            pcieQueuePackets=16,
+            pcieTags=64,
+            pcieTopology="root",
+            startupDelay=1,
+            interNodeStartup=1,
+            startupLL=1,
+            startupLL128=1,
+            startupSIMPLE=1,
+        )
+    )
+
+
 def test_rotating_ring_shares_one_host_root_for_two_channels():
     compare(
         dict(
