@@ -424,6 +424,31 @@ def test_hierarchical_rdma_routes(topology, path, op):
     compare(flags, limit=0.10)
 
 
+@pytest.mark.parametrize("credits", [16, 32, 64])
+def test_cpu_staging_during_a_shared_write_burst(credits):
+    flags = dict(
+        HIER,
+        numNodes=4,
+        collective="alltoall",
+        dataSize=16 * (8 << 10),
+        interNodeTopology="tor",
+        interNodeBandwidth=200,
+        rdmaSubmission="detailed",
+        rdmaDataPath="staged",
+        rdmaInitiator="cpu",
+        rdmaStagingBufferBytes=1 << 20,
+        pcieModel="tlp",
+        pciePostedHeaderCredits=credits,
+        pciePostedDataCredits=credits * 16,
+        startupDelay=1,
+        startupLL=1,
+        startupLL128=1,
+        startupSIMPLE=1,
+        interNodeStartup=1,
+    )
+    compare(flags, limit=0.10)
+
+
 @pytest.mark.parametrize(
     "nodes,gpus,op,fabric,latency,bandwidth,shard",
     [

@@ -195,6 +195,18 @@ def test_pcie_mixed_hops_tags_and_credits():
     assert pcie_transfer(replace(c, pcieGeneration=5), "read", size).duration_ns < fast.duration_ns
 
 
+def test_concurrent_host_writes_share_the_last_credit_window():
+    c = Scenario(pcieGeneration=5, pciePostedHeaderCredits=16, pciePostedDataCredits=256)
+    size = 64 << 10
+    one = pcie_transfer(c, "write", size, host=True)
+    shared = pcie_transfer(c, "write", size, host=True, ingress_ports=4)
+    final_link = pcie_transfer(replace(c, pcieTopology="root"), "write", size, host=True)
+    assert one.service_ns > shared.service_ns == final_link.service_ns
+    assert shared.duration_ns > final_link.duration_ns
+    assert shared.write_tlps == one.write_tlps == final_link.write_tlps
+    assert shared == pcie_transfer(c, "write", size, host=True, ingress_ports=8)
+
+
 def test_non_dword_read_window_respects_the_next_request_offset():
     # The first request carries five bytes. Each subsequent request
     # starts one byte past a DWORD and can carry at most four bytes.
@@ -431,6 +443,9 @@ def test_unsupported_inputs_are_not_silently_ignored(invalid):
         {"switches": -2},
         {"source_gbps": float("inf")},
         {"destination_gbps": -1},
+        {"ingress_ports": 0},
+        {"ingress_ports": True},
+        {"host": True, "ingress_ports": 2},
     ],
 )
 def test_invalid_pcie_path(kwargs):

@@ -97,6 +97,7 @@ def pcie_transfer(
     link_lanes=None,
     source_gbps=0,
     destination_gbps=0,
+    ingress_ports=1,
 ):
     """Predict an isolated NIC DMA, optionally with mixed link widths.
 
@@ -104,6 +105,9 @@ def pcie_transfer(
     targets the root complex. An explicit number of PCIe switches models a
     custom chain between two endpoints, as in custom-pcie-topology.cc.
     Alternatively supply one lane count per link, starting at the NIC.
+    For synchronized writes to host memory, ingress_ports counts the
+    independent senders feeding the switch. The result is still per
+    sender. The caller schedules contention on the common uplink.
     """
     if operation not in ("read", "write") or any(
         not isinstance(v, Integral) or isinstance(v, bool) or v < 0 for v in (size, address)
@@ -121,6 +125,10 @@ def pcie_transfer(
         raise ValueError("switches must be a nonnegative integer")
     if host and switches is not None:
         raise ValueError("Choose a host target or a custom chain")
+    if type(ingress_ports) is not int or ingress_ports < 1:
+        raise ValueError("ingress_ports must be a positive integer")
+    if ingress_ports > 1 and (operation != "write" or not host or c.pcieTopology != "switch"):
+        raise ValueError("Multiple ingress ports require switched writes to host memory")
     rate = c.pcie_rate
     if link_lanes is not None:
         if switches is not None or host:
@@ -157,13 +165,13 @@ def pcie_transfer(
     payload = min(c.pcieMps, limit, 4 * ceildiv(size, 4))
     credits = min(header, data // ceildiv(payload, 16))
     dllp = max(1, ns(8, rate))
-    credit_rtt = (
-        head
-        + 2 * c.pcieLinkLatencyNs
-        + dllp
-        + c.pcieCreditUpdateNs
-        + max(store, delay if hops > 1 else 0)
-    )
+    credit_link = head + 2 * c.pcieLinkLatencyNs + dllp + c.pcieCreditUpdateNs
+    credit_rtt = credit_link + max(store, delay if hops > 1 else 0)
+    if ingress_ports > 1:
+        # Each ingress has its own credits. Forwarding at the switch
+        # returns those credits. The outgoing link has only one window
+        # and its credit return depends on the host, not a second switch.
+        credit_rtt = max(ceildiv(credit_rtt, ingress_ports), credit_link + store)
     replay = c.pcieReplayBufferBytes // (payload + (20 if read else 24))
     ack_rtt = (
         head + 2 * c.pcieLinkLatencyNs + dllp + min((c.pcieAckEvery - 1) * head, c.pcieAckDelayNs)

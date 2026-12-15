@@ -15,6 +15,13 @@ from .schedule import Stage
 from .staging import MAX_REQUESTS, MAX_REQUESTS_PER_RANK, StagedExchange, StagedWork
 
 
+def _staged_writers(c):
+    """Independent ingress links contributing to a shared host port."""
+    if c.algorithm == "hierarchical" and c.rdmaDataPath == "staged" and c.pcieTopology == "switch":
+        return c.gpusPerNode
+    return 1
+
+
 def _dma(c, read, size, offset, host):
     """NIC reads a payload/WQE or writes a payload/CQE."""
     source = (c.rdmaHostReadGbps if host else c.rdmaHbmReadGbps) if read else 0
@@ -28,6 +35,7 @@ def _dma(c, read, size, offset, host):
             host=host,
             source_gbps=source,
             destination_gbps=sink,
+            ingress_ports=_staged_writers(c) if host and not read else 1,
         )
     bus = c.rdmaPcieReadGbps if read else c.rdmaPcieWriteGbps
     service = max(ns(size, bus), ns(size, source or sink))
@@ -42,7 +50,13 @@ def _copy_train(c, size, to_gpu):
     engine = ns(size, c.rdmaH2dGbps if to_gpu else c.rdmaD2hGbps)
     if c.pcieModel == "tlp":
         copy = pcie_transfer(
-            c, "read" if to_gpu else "write", size, host=True, source_gbps=src, destination_gbps=dst
+            c,
+            "read" if to_gpu else "write",
+            size,
+            host=True,
+            source_gbps=src,
+            destination_gbps=dst,
+            ingress_ports=1 if to_gpu else _staged_writers(c),
         )
         return replace(
             copy,
@@ -648,7 +662,7 @@ def _staged_cost(c, size, count):
     upload = _copy(c, size, False)
     download = _copy(c, size, True)
     read = _dma(c, True, size, 0, True)
-    write = pcie_transfer(c, "write", size, host=True)
+    write = pcie_transfer(c, "write", size, host=True, ingress_ports=_staged_writers(c))
     requests = read.read_requests * max(1, ns(24, c.pcie_rate))
     submit, cq, issue_gap, _ = _submission(c, count)
     fill = w.ready - upload - download - submit - w.service
@@ -772,7 +786,7 @@ def remote_phase(c, size, dense):
             chunks = [_staged_cost(c, chunk, count)] * (size // chunk)
             if size % chunk:
                 chunks.append(_staged_cost(c, size % chunk, count))
-            tlp = pcie_transfer(c, "write", c.pcieMps, host=True)
+            tlp = pcie_transfer(c, "write", c.pcieMps, host=True, ingress_ports=_staged_writers(c))
             queue = tlp.service_ns * c.pcieQueuePackets
             return StagedExchange(c, chunks, dense, queue).run()
 

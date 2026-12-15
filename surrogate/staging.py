@@ -27,6 +27,28 @@ def _controls(c, size):
     return (packets // update + packets // ack) * max(1, ns(8, c.pcie_rate))
 
 
+def _posted_window(c, queue_ns):
+    """Return the posted-write window and the delay to enter a full switch.
+
+    The egress queue holds only part of the writes in flight. Once a
+    read enters it, arbitration can pick the read ahead of unrelated
+    writes. Older writes still waiting for admission must enter first.
+    Deduct a link round trip and half a credit-update period for credits
+    that have left the switch but have yet to return to the requester.
+    """
+    credits = min(c.pciePostedHeaderCredits, c.pciePostedDataCredits // (c.pcieMps // 16))
+    service = queue_ns // c.pcieQueuePackets
+    window = c.gpusPerNode * credits * service
+    flight = (
+        2 * c.pcieLinkLatencyNs
+        + c.pcieSwitchLatencyNs
+        + c.pcieCreditUpdateNs // 2
+        + service
+        + max(1, ns(8, c.pcie_rate))
+    )
+    return window, max(0, window - queue_ns - flight)
+
+
 @dataclass(frozen=True)
 class StagedWork:
     size: int
@@ -69,6 +91,8 @@ class StagedExchange:
             )
         self.total = sum(w.size for _, w in self.sequence[0])
         self.fits = self.total <= c.rdmaStagingBufferBytes
+        self.posted_ns, self.admission_ns = _posted_window(c, queue_ns)
+        self.first_send = 0
         self.events = []
         self.control = {size: _controls(c, size) for size in {w.size for w in chunks}}
         self.index = [0] * c.ranks
@@ -124,6 +148,13 @@ class StagedExchange:
             if self.c.rdmaInitiator == "gpu":
                 finish = group[-1][0]
             ready = max(self.issued[src], finish + w.d2h - w.upload + w.submit)
+            if self.shared and self.fits and self.c.rdmaInitiator == "cpu":
+                # The WQE fetch and then the payload read compete with
+                # the remaining synchronized D2H writes. Refill traffic
+                # has separate, asynchronous issue times in _send.
+                ready += min(2 * self.admission_ns, max(0, group[-1][0] - ready))
+                if src == 0 and k == 0:
+                    self.first_send = ready
             self.issued[src] = ready + w.issue_gap
             pending.append((ready, k))
         if idle and pending:
@@ -181,7 +212,7 @@ class StagedExchange:
         # At the NIC a non-posted read waits behind ordered PCIe writes.
         now = max(now, min(self.write[src], now + self.queue_ns))
         if self.shared:
-            if self.c.rdmaInitiator == "cpu":
+            if self.c.rdmaInitiator == "cpu" and not self.fits:
                 now += min(self.queue_ns, max(0, self.up[host] - now))
             self.up[host] = max(self.up[host], now) + w.requests
             now = self._down(now, host, w.source + self.control[w.size], w)
@@ -298,6 +329,11 @@ class StagedExchange:
             # gap. Keep the original earliest start for the actual copy.
             overlap = (self.c.gpusPerNode - 1) * self.queue_ns
             self.up[host] = max(start - overlap, self.up[host]) + w.requests
+            if self.fits:
+                # The H2D read can wait behind other NICs' posted writes.
+                # Earlier GPU copies can hide that wait.
+                writes = (self.c.gpusPerNode - 1) * w.sink
+                start = max(start, done + min(self.admission_ns, max(0, writes - self.queue_ns)))
             start = self._down(start, host, w.download + self.control[w.size], w)
         self.deliver[dst] = start + w.download
         occupied.append((start + w.h2d, w.size))
@@ -323,8 +359,45 @@ class StagedExchange:
             concurrent = min(peers, c.rdmaStagingBufferBytes // w.size)
             spill = (w.size - self.window) / w.size
             delay = min(self.queue_ns, spill * w.upload) + min(self.queue_ns, spill * w.source)
+            if self.fits:
+                # All peers can be in flight together. Only the final
+                # admission stall remains exposed after the burst.
+                concurrent = min(concurrent, 2)
+                delay = min(delay, self.admission_ns)
             drain = max(drain, round((concurrent - 1) * delay))
         return ports * drain
+
+    def _incast_drain(self, ready):
+        """Exposed time when incoming writes overlap the initial upload.
+
+        All hosts visit peers in rank order. The first target can receive
+        a burst from every other host while still uploading its own data.
+        The GPU and NIC then both write to the shared upstream link. Ordered
+        reads behind these writes leave the downstream link temporarily idle.
+        Estimate its missed overlap from the two directional service totals.
+        """
+        if not self.first_send:
+            return 0
+        g = self.c.gpusPerNode
+        work = self.sequence[0]
+        first = work[0][1]
+        upload = g * sum(w.upload for _, w in work)
+        remaining = upload - self.first_send - first.fill
+        if remaining <= 0:
+            return 0
+        sink = g * sum(w.sink for _, w in work)
+        # One NIC read and one GPU read, with reverse ACKs and UpdateFC.
+        control = g * sum(self.control[w.size] for _, w in work)
+        upstream = upload + sink + control + 2 * g * sum(w.requests for _, w in work)
+        downstream = g * sum(w.source + w.download for _, w in work) + 2 * control
+        # Allow overlap for traffic to the first peer host or two posted
+        # windows and the pipeline fill. Admission of the first two reads
+        # already delayed the start. Count only the additional stall, at
+        # most the duration of both competing sets of writes.
+        overlap = max(upload // (self.c.numNodes - 1), 2 * self.posted_ns + first.fill)
+        overlap += 2 * self.admission_ns
+        exposed = max(0, upstream + downstream - overlap - ready)
+        return min(exposed, remaining + min(remaining, sink))
 
     def _trunk_train(self):
         """Estimate a synchronized refill train on a single host pair.
@@ -403,6 +476,7 @@ class StagedExchange:
                 heappush(self.events, (ack, _RELEASE, src, k))
                 self.quiet = max(self.quiet, ack)
         drain = self._queue_drain()
+        drain += self._incast_drain(self.ready + drain)
         trunk = self._trunk_train()
         ready = max(self.ready + drain, trunk)
         quiet = self.quiet + drain
