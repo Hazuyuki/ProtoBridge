@@ -5,7 +5,7 @@ from dataclasses import replace
 from heapq import heappop, heappush
 
 from .config import Scenario, parse_flags
-from .duplex import RingPorts, parallel_ring
+from .duplex import RingPorts, grouped_exchange, parallel_ring
 from .fabric import (
     Train,
     ceildiv,
@@ -288,7 +288,6 @@ def _flat_exchange(c, algorithm, protocol):
     n = c.ranks
     shard = ceildiv(c.dataSize, n)
     startup_protocol = c.protocol(c.dataSize)
-    grouped = c.nccl and c.fabricType == "NVLink" and c.collective == "alltoall"
     ack = 0
     if c.numNodes > 1:
         if algorithm == "ring":
@@ -307,13 +306,22 @@ def _flat_exchange(c, algorithm, protocol):
         wire = wire_bytes(c, shard, protocol)
         time = _ring_rounds(c, path, path.train(wire))
         domain = "scaleup"
-    else:
-        if grouped:
+    elif c.collective == "alltoall" and (
+        (c.nccl and c.fabricType == "NVLink") or c.mcclOptimizationA2A >= 0
+    ):
+        small = large = protocol
+        if c.nccl and c.fabricType == "NVLink":
             limit = (c.p2pChannelsPerPeer or 1) * 16384
             if not c.forceProtocol:
-                protocol = "LL" if shard <= limit else "SIMPLE"
-            startup_protocol = protocol
-        time = local_exchange(c, shard, protocol, n, rotating=grouped or c.mcclOptimizationA2A >= 0)
+                small = "LL" if c.dataSize // n <= limit else "SIMPLE"
+                large = "LL" if shard <= limit else "SIMPLE"
+            # The injector waits for the slower protocol once at launch.
+            startup_protocol = max((small, large), key=lambda p: startup(c, p))
+        protocol = "per_transfer" if small != large else large
+        time = grouped_exchange(c, small, large)
+        domain = "scaleup"
+    else:
+        time = local_exchange(c, shard, protocol, n)
         domain = "scaleup"
     start = startup(c, startup_protocol)
     name = "reducescatter" if c.collective == "allreduce" else c.collective

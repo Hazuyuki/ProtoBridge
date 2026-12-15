@@ -27,14 +27,20 @@ def wire_bytes(c, size, protocol):
     raise ValueError(f"Unknown protocol {protocol}")
 
 
-def ns(bytes_, gbps):
+def ns(bytes_, gbps, *, switch=False):
     """ns-3 rounds each link serialization independently to the nearest ns."""
     if type(gbps) is int and gbps:
         whole, rem = divmod(bytes_ * 8, gbps)
         if 2 * rem == gbps:
-            # TimeBounds::FromBitRate first truncates the fractional
-            # second to 64 binary places. This matters for a half-ns tie.
-            fixed = ((bytes_ * 8) << 64) // (gbps * 1000000000)
+            if switch:
+                # NvSwitch::ForwardPacket uses FromRate, which converts
+                # double seconds to the nearest 64.64 fixed-point value.
+                value = bytes_ * 8 / (gbps * 1000000000) * (1 << 64)
+                fixed = int(value) + (value - int(value) >= 0.5)
+            else:
+                # TimeBounds::FromBitRate truncates the fractional second
+                # to 64 binary places. This matters for a half-ns tie.
+                fixed = ((bytes_ * 8) << 64) // (gbps * 1000000000)
             return (fixed * 1000000000 + (1 << 63)) >> 64
         return whole + (2 * rem > gbps)
     return int(bytes_ * 8 / gbps + 0.5) if gbps else 0
@@ -91,7 +97,7 @@ class Path:
         rounds = ceildiv(count, lanes)
         encoded = self.coding.encoded(body) if self.coding else body
         head = ns(encoded + 41, self.gbps)
-        downstream = ns(encoded + 39, self.gbps)
+        downstream = ns(encoded + 39, self.gbps, switch=True)
         last = size - (count - 1) * body
         service = rounds * head
         if (count - 1) % lanes == 0:
@@ -238,12 +244,11 @@ def _ring_exchange(path, train, participants):
     return origin + train.stalls + max(chain, port)
 
 
-def local_exchange(c, size, protocol, participants, *, rotating=False):
-    """All ranks submit one transfer per peer.
+def local_exchange(c, size, protocol, participants):
+    """All ranks submit transfers in destination order.
 
-    With destination-sorted peer order the final receiver sees a synchronized
-    burst after the preceding destinations have been served. Rotating the peer
-    by source (grouped P2P) makes each round a permutation instead.
+    On a shared switch the final receiver sees a synchronized burst
+    after the preceding destinations have been served.
     """
     if participants < 2 or not size:
         return 0
@@ -254,7 +259,7 @@ def local_exchange(c, size, protocol, participants, *, rotating=False):
     if path.hops == 1:
         return train.duration
     sent = path.continuous(train, participants - 1)
-    if rotating or participants == 2:
+    if participants == 2:
         return train.flight + train.stalls + sent
     # NvSwitch forwards the first arrival on a free output immediately.
     # Simultaneous peers wait for Arbitrate(), armed by the first ingress.

@@ -105,9 +105,27 @@ at the transition from ReduceScatter to AllGather.
 
 For NCCL, LL carries 64 bytes per 128 wire bytes and LL128 carries 120 per
 128. SIMPLE uses `protocolWireEfficiency`. `forceProtocol` values 1, 2 and
-3 select LL, LL128 and SIMPLE where supported. The NCCL grouped AllToAll
-path uses the peer shard and channel count. The MCCL model uses SIMPLE on
-the wire. To exercise ProtoBridge's local MCCL AllToAll dispatch, use
+3 select LL, LL128 and SIMPLE where supported.
+
+For local grouped NCCL AllToAll on switched or full-mesh NVLink,
+destination rank `j` owns `D // R + (j < D % R)` bytes. Unless forced, each
+transfer uses LL up to and including `16384 * (p2pChannelsPerPeer or 1)`
+bytes, then SIMPLE. The stage reports `per_transfer` when both occur.
+For example, four ranks, one channel and 65537 bytes produce one
+16385-byte SIMPLE destination and three 16384-byte LL destinations.
+The launch uses the larger startup once, subject to the explicit startup
+overrides. The smaller LL messages can take longer on the wire.
+
+On a switch, a short fragment or a returning credit can move the next
+egress assignment. The model groups equal lanes and uses a representative
+rank when the peer transfers have the same timing. If the destination
+sizes change that timing, it follows NCCL's peer offsets across ranks.
+The budget is 1024 waves of link transmissions, or 4096 if all the data
+can reach the switch ahead of any returning credit. For larger schedules
+it estimates the busy time from the slower destination class.
+
+The MCCL model uses SIMPLE on the wire. To exercise ProtoBridge's local
+MCCL AllToAll dispatch, use
 `protocolModel=ns3::McclProtocolModel`, `fabricType=MetaXLink`, a switched
 or full-mesh topology and an equal shard per rank. Use
 `mcclOptimizationA2A=0` or `mcclOptimizationA2A=1` together with

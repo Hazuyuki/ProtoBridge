@@ -18,7 +18,7 @@ from surrogate import (
     pcie_transfer,
 )
 from surrogate.__main__ import main
-from surrogate.fabric import wire_bytes
+from surrogate.fabric import ns, wire_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "configs" / "protocol_configs"
@@ -111,6 +111,51 @@ def test_grouped_alltoall_launch_and_wire():
     b = model.estimate(1 << 20, **mc, mcclOptimizationA2A=1, mcclAllToAllDispatch="grouped_p2p")
     assert a == b
     assert a.total_ns < model.estimate(1 << 20, **mc).total_ns
+
+
+@pytest.mark.parametrize("topology", ["switched", "fullmesh"])
+def test_destination_owned_protocol_cutoff(topology):
+    n, channels = 5, 4
+    limit = n * channels * 16384
+    m = Surrogate(
+        collective="alltoall",
+        topology=topology,
+        numGpus=n,
+        p2pChannelsPerPeer=channels,
+        startupLL=1900,
+        startupSIMPLE=1600,
+    )
+    assert m.estimate(limit).stages[0].protocol == "LL"
+    for i in range(1, n):
+        both = m.estimate(limit + i).stages[0]
+        assert (both.protocol, both.startup_ns) == ("per_transfer", 1900)
+        assert m.estimate(limit + i, startupDelay=99).stages[0].startup_ns == 99
+        assert m.estimate(limit + i, startupSIMPLE=2400).stages[0].startup_ns == 2400
+        assert m.estimate(limit + i, forceProtocol=2).stages[0].protocol == "LL128"
+    assert m.estimate(limit + n).stages[0].protocol == "SIMPLE"
+    assert m.estimate(1).stages[0].protocol == "LL"
+    with pytest.raises(ValueError, match="p2pChannelsPerPeer"):
+        m.estimate(limit, p2pChannelsPerPeer=3)
+
+
+def test_half_nanosecond_ties_on_distinct_links():
+    # FromBitRate truncates the fractional seconds in 64.64.
+    # The output serializer at a switch uses FromRate.
+    assert ns(75, 400) == 1
+    assert ns(75, 400, switch=True) == 2
+
+
+def test_unequal_exchange_has_a_bounded_fallback(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("Expanded a large rank-by-rank schedule")
+
+    monkeypatch.setattr("surrogate.duplex._permutations", fail)
+    n = 4096
+    m = Surrogate(collective="alltoall", topology="switched", numGpus=n, linksPerGpu=8)
+    mixed = m.estimate(n * 16384 + 1)
+    assert mixed.stages[0].protocol == "per_transfer"
+    assert mixed.total_ns >= m.estimate(n * 16384).total_ns
+    assert m.estimate(1 << 42).total_ns > mixed.total_ns
 
 
 @pytest.mark.parametrize(

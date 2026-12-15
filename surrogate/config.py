@@ -344,6 +344,15 @@ class Scenario:
                 and self.rdmaRemoteAddress < self.rdmaSignalAddress + 8
             ):
                 raise ValueError("RDMA signal must not overlap the destination payload")
+        if (
+            self.collective == "alltoall"
+            and self.numNodes == 1
+            and self.nccl
+            and self.fabricType == "NVLink"
+            and self.local_topology in ("switched", "fullmesh")
+            and self.p2pChannelsPerPeer not in (0, 1, 2, 4, 8, 16, 32, 64)
+        ):
+            raise ValueError("p2pChannelsPerPeer must be zero or a power of two up to 64")
         if self.mcclOptimizationA2A != -1 or self.mcclAllToAllDispatch:
             expected = "grouped_p2p" if self.mcclOptimizationA2A == 1 else ""
             if (

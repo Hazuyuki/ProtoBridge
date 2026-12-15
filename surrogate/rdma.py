@@ -111,7 +111,11 @@ def _control(c, size=0):
     path = remote_path(c)
     if size:
         size = max(size + 10, wire_bytes(c, size, c.interNodeFabricType))
-    return path.fixed + ns(size + 41, path.gbps) + (path.hops - 1) * ns(size + 39, path.gbps)
+    return (
+        path.fixed
+        + ns(size + 41, path.gbps)
+        + (path.hops - 1) * ns(size + 39, path.gbps, switch=True)
+    )
 
 
 def _fragments(c, size, native):
@@ -186,7 +190,7 @@ def _payload(c, size, native, read):
     fetch, source = _stream(c, True, src, span, full)
     store, sink = _stream(c, False, dst, span, full)
     tx = ns(wire + 41, path.gbps)
-    forward = ns(wire + 39, path.gbps)
+    forward = ns(wire + 39, path.gbps, switch=True)
     flight = path.fixed + (path.hops - 1) * forward
     network = full * tx
     head = fetch + tx + flight + store
