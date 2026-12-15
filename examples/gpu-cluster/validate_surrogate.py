@@ -65,11 +65,48 @@ def profile_options():
         yield dict(shape, protocolConfig=str(path.relative_to(ROOT)))
 
 
-def cases(seed, samples):
+def cases(seed, samples, *, exclude_seeds=()):
     """One random size inside each log interval for every workload stratum."""
     rng = random.Random(seed)
+    if not exclude_seeds:
+        for index in range(samples):
+            yield from stratum(rng, index, samples)
+        return
+
+    def key(case):
+        domain, flags = case
+        return domain, json.dumps(flags, sort_keys=True)
+
+    # A different seed alone can repeat an input, especially in the first
+    # few byte intervals. Redraw only those entries, keeping the operation
+    # and interval fixed. The main RNG stream and all other inputs stay
+    # unchanged. This step never sees packet times or predictions.
+    seen = {key(case) for prior in exclude_seeds for case in cases(prior, samples)}
+    redraw = random.Random(f"redraw-{seed}")
     for index in range(samples):
-        yield from stratum(rng, index, samples)
+        batch = list(stratum(rng, index, samples))
+        pending = range(len(batch))
+        for attempt in range(128):
+            if attempt:
+                replacement = list(stratum(redraw, index, samples))
+                for pos in pending:
+                    batch[pos] = replacement[pos]
+            collisions = []
+            for pos in pending:
+                identity = key(batch[pos])
+                if identity in seen:
+                    collisions.append(pos)
+                else:
+                    seen.add(identity)
+            if not collisions:
+                break
+            pending = collisions
+        else:
+            raise ValueError(
+                f"No disjoint input in interval {index}, position {collisions[0]}. "
+                "Try fewer intervals or fewer excluded seeds."
+            )
+        yield from batch
 
 
 def stratum(rng, i, samples):
@@ -828,6 +865,12 @@ def main(argv=None):
         help="Use fixed or randomized inputs. pcie-hierarchy and fixed-pcie sum packet phases",
     )
     parser.add_argument("--seed", type=int, help="Randomized suites only (default 734619)")
+    parser.add_argument(
+        "--exclude-seeds",
+        type=int,
+        nargs="+",
+        help="Exclude standard draws from these seeds with the same sample count",
+    )
     parser.add_argument("--samples", type=int, help="Random samples per stratum (default 8)")
     parser.add_argument(
         "--sizes", type=int, nargs="+", help="Input byte counts for the fixed sweeps"
@@ -848,6 +891,8 @@ def main(argv=None):
     parser.add_argument("--chain", help="Path to custom-pcie-topology")
     parser.add_argument("--mesh", help="Path to pcie-exchange")
     opts = parser.parse_args(argv)
+    if opts.exclude_seeds and opts.suite != "standard":
+        parser.error("--exclude-seeds requires the standard suite")
     integrated = opts.suite in (INTEGRATED, "fixed-collective")
     if opts.suite in ("fixed", "fixed-pcie", "fixed-collective"):
         if opts.samples is not None or opts.seed is not None:
@@ -903,7 +948,10 @@ def main(argv=None):
         p95_limit_pct=opts.tail_limit,
     )
     opts.output_dir.mkdir(parents=True, exist_ok=True)
-    if opts.sizes is not None:
+    if opts.exclude_seeds:
+        meta["exclude_seeds"] = opts.exclude_seeds
+        cases_iter = cases(opts.seed, opts.samples, exclude_seeds=opts.exclude_seeds)
+    elif opts.sizes is not None:
         meta["sizes"] = opts.sizes
         cases_iter = fixed_cases(opts.sizes, pcie=opts.suite != "fixed")
     else:
@@ -916,6 +964,10 @@ def main(argv=None):
         }
         cases_iter = factory[opts.suite](opts.seed, opts.samples)
     matrix = list(integrated_cases(cases_iter) if integrated else cases_iter)
+    if opts.exclude_seeds:
+        meta["redrawn_inputs"] = sum(
+            a != b for a, b in zip(matrix, cases(opts.seed, opts.samples), strict=True)
+        )
     rows = []
     groups = defaultdict(list)
     print(f"Running {len(matrix)} paired simulations with {opts.jobs} worker(s)", flush=True)

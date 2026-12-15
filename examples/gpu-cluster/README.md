@@ -114,6 +114,14 @@ single simulation and `pcie-hierarchy` sums separate packet runs at explicit
 barriers. The striped test builds a curve from the ordered-write example
 and checks other sizes for that layout.
 
+The standard suite also supports disjoint draws. For example, pass
+`--seed 3 --samples 8 --exclude-seeds 1 2` to avoid exact inputs generated
+by seeds 1 and 2 with eight samples on the same script revision. A repeated
+domain and flag set is redrawn in its original workload and size interval
+before simulation. Other inputs stay unchanged. The summary records the
+excluded seeds and redraw count. Very small intervals can run out of
+distinct sizes. In that case reduce the sample count or exclude fewer seeds.
+
 Use `--suite fixed` for fixed local and inter-host links. Use
 `--suite fixed-collective` for GPU and PCIe transfers and `fixed-pcie`
 for the same schedules split at barriers. The following command selects

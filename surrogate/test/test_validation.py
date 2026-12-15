@@ -21,6 +21,34 @@ def scripts(monkeypatch):
     return validate_surrogate, calibrate_striped_pcie
 
 
+def test_redraw_keeps_unrelated_inputs_and_size_intervals(scripts, monkeypatch):
+    validate, _ = scripts
+
+    def pairs(rng, i, samples):
+        # A small domain makes a collision likely even with different seeds.
+        yield "small", dict(index=i, size=rng.randrange(4))
+        yield "large", dict(index=i, size=rng.randrange(1 << 30))
+
+    monkeypatch.setattr(validate, "stratum", pairs)
+    previous = list(validate.cases(712, 24))
+    original = list(validate.cases(228, 24))
+    fresh = list(validate.cases(228, 24, exclude_seeds=[712]))
+    assert fresh == list(validate.cases(228, 24, exclude_seeds=[712]))
+    assert original != fresh
+    assert len(fresh) == 48
+    for before, after in zip(original, fresh, strict=True):
+        assert after not in previous
+        assert before[0] == after[0] and before[1]["index"] == after[1]["index"]
+        assert (before != after) == (before in previous)
+
+
+def test_redraw_rejects_exhausted_intervals(scripts, monkeypatch):
+    validate, _ = scripts
+    monkeypatch.setattr(validate, "stratum", lambda *args: [("fixed", {"size": 1})])
+    with pytest.raises(ValueError, match="No disjoint input"):
+        list(validate.cases(2, 1, exclude_seeds=[1]))
+
+
 def test_validation_matrix_is_reproducible(scripts):
     validate, _ = scripts
     runs = list(validate.cases(328, 2))
@@ -143,6 +171,7 @@ def test_staging_sweep_changes_only_queue_and_credit_windows(scripts):
     "options",
     [
         ["--suite", "fixed", "--seed", "1"],
+        ["--suite", "pcie-pressure", "--exclude-seeds", "1"],
         ["--suite", "fixed", "--sizes", "128", "128"],
         ["--suite", "fixed-pcie", "--sizes", "17"],
         ["--suite", "fixed-pcie", "--sizes", str(256 << 20)],
