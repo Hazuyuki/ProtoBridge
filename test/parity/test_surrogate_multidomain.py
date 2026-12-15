@@ -1120,3 +1120,129 @@ def test_ring_reversal_shares_proxy_device():
         interNodeStartup=1,
     )
     compare(flags, limit=0.01)
+
+
+@pytest.mark.parametrize("collective", ["allreduce", "allgather", "reducescatter"])
+@pytest.mark.parametrize("queue", [1, 4])
+def test_detailed_ring_admits_other_senders_while_waiting_for_ack(collective, queue):
+    compare(
+        dict(
+            HIER,
+            algorithm="ring",
+            collective=collective,
+            interNodeLatency=3500,
+            interNodeBandwidth=200,
+            linksPerGpu=4,
+            bandwidth=400,
+            latency=360,
+            rdmaSubmission="detailed",
+            rdmaQueueDepth=queue,
+            rdmaPcieReadGbps=192,
+            rdmaPcieWriteGbps=205,
+            startupDelay=1,
+            dataSize=8 * 11020,
+        )
+    )
+
+
+def test_rotating_ring_shares_only_the_network_part_of_the_dma_train():
+    compare(
+        dict(
+            HIER,
+            algorithm="ncclring",
+            numNodes=4,
+            ringChannels=4,
+            interNodeLatency=250,
+            interNodeBandwidth=800,
+            intraNodeTopology="fullmesh",
+            numLanes=4,
+            bandwidth=400,
+            latency=135,
+            rdmaSubmission="detailed",
+            rdmaPcieReadGbps=192,
+            rdmaPcieWriteGbps=205,
+            startupDelay=1,
+            dataSize=12 << 20,
+        )
+    )
+
+
+def test_rotating_ring_shares_one_host_root_for_two_channels():
+    compare(
+        dict(
+            HIER,
+            algorithm="ncclring",
+            gpusPerNode=3,
+            ringChannels=2,
+            interNodeTopology="fullmesh",
+            interNodeLatency=3500,
+            interNodeBandwidth=800,
+            linksPerGpu=18,
+            bandwidth=160,
+            latency=360,
+            rdmaDataPath="host",
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+            pcieTopology="switch",
+            pcieMrrs=256,
+            pcieQueuePackets=128,
+            pcieTags=8,
+            startupDelay=1,
+            dataSize=12 * 28080,
+        )
+    )
+
+
+@pytest.mark.parametrize("chunks", [3, 270])
+def test_detailed_ring_accounts_for_each_round_of_staging_reuse(chunks):
+    compare(
+        dict(
+            HIER,
+            algorithm="ncclring",
+            gpusPerNode=2,
+            ringChannels=2,
+            interNodeTopology="rail",
+            interNodeLatency=250,
+            interNodeBandwidth=200,
+            linksPerGpu=4,
+            latency=360,
+            rdmaDataPath="staged",
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+            rdmaStagingBufferBytes=512,
+            rdmaStagingChunkBytes=512,
+            startupDelay=1,
+            dataSize=8 * 512 * chunks,
+        )
+    )
+
+
+def test_detailed_ring_returns_ack_during_the_reverse_stream():
+    compare(
+        dict(
+            HIER,
+            algorithm="ncclring",
+            gpusPerNode=2,
+            ringChannels=2,
+            interNodeTopology="tor",
+            interNodeBandwidth=100,
+            intraNodeTopology="fullmesh",
+            numLanes=4,
+            bandwidth=160,
+            latency=510,
+            rdmaDataPath="staged",
+            rdmaSubmission="detailed",
+            pcieTopology="root",
+            pcieModel="tlp",
+            pcieGeneration=5,
+            pcieLanes=8,
+            pcieMrrs=256,
+            pcieTags=64,
+            rdmaMtu=8192,
+            rdmaStagingChunkBytes=32768,
+            startupDelay=1,
+            dataSize=8 * 119445,
+            **validation.MCCL,
+        ),
+        limit=0.1,
+    )

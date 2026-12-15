@@ -566,6 +566,77 @@ def staging_cases(seed, samples):
             )
 
 
+def rdma_ring_cases(seed, samples):
+    """Cross host boundaries with detailed writes, with and without rotation.
+
+    Hold shard sizes in the same range across rank counts and channel
+    counts. A minimal launch delay makes PCIe and staging costs visible.
+    """
+    rng = random.Random(seed)
+    pick = rng.choice
+    for i in range(samples):
+        for route, algorithm, mode, memory in product(
+            FABRICS, ("ring", "ncclring"), ("bandwidth", "tlp"), MEMORIES
+        ):
+            n, g = pick((2, 3, 4)), pick((2, 4, 8))
+            parallel = algorithm == "ncclring"
+            channels = pick((1, max(2, g // 2), g)) if parallel else 1
+            shard = int(2 ** (6 + 11 * (i + rng.random()) / samples))
+            options = dict(
+                numNodes=n,
+                gpusPerNode=g,
+                algorithm=algorithm,
+                collective="allreduce" if parallel else pick(COLLECTIVES[:3]),
+                dataSize=shard * n * g * channels,
+                interNodeTopology=route,
+                intraNodeTopology=pick(("switched", "fullmesh")),
+                bandwidth=pick((160, 225, 400, 800)),
+                latency=pick((135, 360, 510)),
+                numLanes=pick((1, 2, 4)),
+                linksPerGpu=pick((2, 4, 18)),
+                interNodeBandwidth=pick((100, 200, 400, 800)),
+                interNodeLatency=pick((250, 950, 3500)),
+                startupDelay=1,
+                interNodeStartup=1,
+                perStepSwOverhead=pick((0, 50, 200)),
+                switchVoqDepth=65536,
+                rdmaSubmission="detailed",
+                rdmaDataPath=memory,
+                rdmaInitiator=pick(("cpu", "gpu")),
+                rdmaMtu=pick((2048, 4096, 8192)),
+                pcieModel=mode,
+            )
+            if parallel:
+                options["ringChannels"] = channels
+            if route == "leafspine":
+                options["interNodeSpines"] = pick((1, 2, 4))
+            if i % 2:
+                options.update(MCCL)
+            if memory == "staged":
+                unit = pick((16384, 32768, 65536))
+                options.update(
+                    rdmaStagingChunkBytes=unit, rdmaStagingBufferBytes=unit * pick((1, 2, 4))
+                )
+            if mode == "tlp":
+                options.update(
+                    pcieTopology=pick(("root", "switch")),
+                    pcieGeneration=pick((4, 5)),
+                    pcieLanes=pick((8, 16)),
+                    pcieTags=pick((16, 32, 64)),
+                    pcieMrrs=pick((256, 512, 1024)),
+                )
+            else:
+                options.update(
+                    rdmaPcieReadGbps=pick((192, 384)),
+                    rdmaPcieWriteGbps=pick((205, 410)),
+                    rdmaHostReadGbps=pick((250, 500)),
+                    rdmaHostWriteGbps=pick((280, 560)),
+                    rdmaD2hGbps=pick((144, 300)),
+                    rdmaH2dGbps=pick((165, 330)),
+                )
+            yield f"ring-rdma-{memory}", options
+
+
 def packet_phases(flags):
     """Reference plan for equal shards, independent of the predicted stages."""
     n, g = flags["numNodes"], flags["gpusPerNode"]
@@ -860,6 +931,7 @@ def main(argv=None):
             "fixed-collective",
             "pcie-pressure",
             "staging-pressure",
+            "rdma-ring",
         ),
         default="standard",
         help="Use fixed or randomized inputs. pcie-hierarchy and fixed-pcie sum packet phases",
@@ -929,7 +1001,7 @@ def main(argv=None):
     )
     mesh = (
         None
-        if integrated or opts.suite in ("fixed", "staging-pressure")
+        if integrated or opts.suite in ("fixed", "staging-pressure", "rdma-ring")
         else executable(opts.mesh, "build/src/gpu-cluster/examples", "pcie-exchange")
     )
     meta = dict(
@@ -961,6 +1033,7 @@ def main(argv=None):
             INTEGRATED: composed_cases,
             "pcie-pressure": pressure_cases,
             "staging-pressure": staging_cases,
+            "rdma-ring": rdma_ring_cases,
         }
         cases_iter = factory[opts.suite](opts.seed, opts.samples)
     matrix = list(integrated_cases(cases_iter) if integrated else cases_iter)

@@ -93,6 +93,55 @@ def test_credit_window_and_parallel_lanes():
     assert model.predict(size, vcBufferSizeBytes=131072) == model.predict(size, vcCredits=1)
 
 
+def test_staged_ring_limits_the_dependency_graph_for_large_messages(monkeypatch):
+    from surrogate import ring_rdma
+
+    model = Surrogate(
+        **HOSTS,
+        algorithm="ncclring",
+        ringChannels=2,
+        rdmaSubmission="detailed",
+        rdmaDataPath="staged",
+        pcieModel="tlp",
+        rdmaStagingChunkBytes=1024,
+        rdmaStagingBufferBytes=3072,
+        startupDelay=1,
+    )
+    calls = 0
+    original = ring_rdma._StagedRing._network
+
+    def transfer(*args):
+        nonlocal calls
+        calls += 1
+        assert calls <= ring_rdma.MAX_REQUESTS
+        return original(*args)
+
+    monkeypatch.setattr(ring_rdma._StagedRing, "_network", transfer)
+    first = model.estimate((1 << 32) + 16 * 91)
+    assert calls > 0
+    calls = 0
+    second = model.estimate((1 << 33) + 16 * 91)
+    assert 0 < calls <= ring_rdma.MAX_REQUESTS
+    assert second.total_ns > first.total_ns > 0
+    assert sum(stage.startup_ns for stage in first.stages) == 1
+
+
+def test_rdma_queue_does_not_charge_an_ack_before_the_first_write():
+    model = Surrogate(
+        numNodes=2,
+        gpusPerNode=1,
+        algorithm="ring",
+        rdmaSubmission="detailed",
+        collective="allgather",
+        rdmaDataPath="gpudirect",
+        startupDelay=1,
+    )
+    single = model.estimate(1024, rdmaQueueDepth=1)
+    assert single == model.estimate(1024, rdmaQueueDepth=4)
+    assert single.stages[-1].name == "RDMA quiet"
+    assert single.stages[-1].duration_ns > 0
+
+
 def test_grouped_alltoall_launch_and_wire():
     model = Surrogate(
         topology="switched",

@@ -21,6 +21,7 @@ from .pcie import pcie_exchange
 from .pipelines import pipeline
 from .profile import read_profile
 from .rdma import batch, remote_phase, transfer
+from .ring_rdma import detailed_ring
 from .schedule import Prediction, Stage, ring_overhead, startup
 
 
@@ -102,6 +103,8 @@ def _parallel_ring(c):
     ack = 0
     if c.numNodes == 1:
         duration = parallel_ring(c, path, wire, local, count, steps, compute)
+    elif c.detailed:
+        duration, ack = detailed_ring(c, size, local, 2, compute, count, reverse=False)
     else:
         remote, ack = _remote_train(c, size)
         duration = mixed_ring(c, local, remote, 2, compute, count, reverse=False)
@@ -130,6 +133,15 @@ def _ring(c, protocol):
     count = 0
     ack = 0
     compute = ring_overhead(c, c.dataSize // n)
+    if c.detailed:
+        duration, ack = detailed_ring(c, size, local_train, passes, compute)
+        yield Stage("ring launch", "startup", start, c.protocol(c.dataSize), start)
+        yield Stage(
+            "RDMA ring", "scaleout" if c.gpusPerNode == 1 else "hierarchical", duration, protocol
+        )
+        if ack:
+            yield Stage("RDMA quiet", "rdma", ack)
+        return
     if c.numNodes > 1:
         train, ack = _remote_train(c, size)
         remote = train.duration

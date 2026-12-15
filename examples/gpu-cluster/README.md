@@ -105,6 +105,8 @@ python3 examples/gpu-cluster/validate_surrogate.py --suite pcie-collective \
   --samples 1 --output-dir /tmp/pb-pcie-groups
 python3 examples/gpu-cluster/validate_surrogate.py --suite pcie-hierarchy \
   --samples 1 --output-dir /tmp/pb-pcie-phases
+python3 examples/gpu-cluster/validate_surrogate.py --suite rdma-ring \
+  --samples 1 --output-dir /tmp/pb-rdma-ring
 python3 examples/gpu-cluster/calibrate_striped_pcie.py --output-dir /tmp/pb-striped
 ```
 
@@ -131,6 +133,11 @@ three sizes around 8 MiB. Omit `--sizes` to sweep 1 KiB through 32 MiB.
 python3 examples/gpu-cluster/validate_surrogate.py --suite fixed-collective \
   --sizes 7340032 8388608 9437184 --timeout 3600 --output-dir /tmp/pb-fixed-groups
 ```
+
+`--suite rdma-ring` covers five network layouts, ordinary and rotated rings,
+two PCIe models and three RDMA data paths. Each sample adds 60 packet runs
+in a common shard-size interval. The ordinary ring includes AllReduce,
+ReduceScatter and AllGather. Rotated rings run AllReduce.
 
 `--suite pcie-pressure` concentrates aligned reads on narrow access links.
 `--suite staging-pressure` varies the PCIe queue depth and posted credits

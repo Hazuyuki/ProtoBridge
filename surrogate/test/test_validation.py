@@ -133,6 +133,24 @@ def test_integrated_validation_requires_both_phases(monkeypatch, scripts, local,
     assert (row["status"] == "complete") is valid
 
 
+def test_rdma_ring_cases_match_the_application_shards(scripts):
+    validate, _ = scripts
+    cases = list(validate.rdma_ring_cases(9812, 3))
+    assert cases == list(validate.rdma_ring_cases(9812, 3))
+    assert len(cases) == 3 * 5 * 2 * 2 * 3
+    combos = set()
+    for domain, flags in cases:
+        channel_count = flags.get("ringChannels", 1)
+        assert flags["dataSize"] % (flags["numNodes"] * flags["gpusPerNode"] * channel_count) == 0
+        assert domain == "ring-rdma-" + flags["rdmaDataPath"]
+        assert flags["rdmaSubmission"] == "detailed"
+        assert validate.predict(domain, flags)[0] > 0
+        combos.add(
+            tuple(flags[k] for k in ("interNodeTopology", "algorithm", "pcieModel", "rdmaDataPath"))
+        )
+    assert len(combos) == 60
+
+
 def test_pressure_cases_use_aligned_reads_on_narrow_access_links(scripts):
     validate, _ = scripts
     cases = list(validate.pressure_cases(948622, 64))
@@ -178,6 +196,7 @@ def test_staging_sweep_changes_only_queue_and_credit_windows(scripts):
         ["--suite", "fixed-collective", "--sizes", str(256 << 20)],
         ["--suite", "pcie-pressure", "--sizes", "1024"],
         ["--suite", "staging-pressure", "--sizes", "1024"],
+        ["--suite", "rdma-ring", "--sizes", "1024"],
     ],
 )
 def test_incompatible_matrix_arguments(scripts, tmp_path, options):

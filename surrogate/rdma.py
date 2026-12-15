@@ -118,7 +118,7 @@ def _control(c, size=0):
     )
 
 
-def _fragments(c, size, native):
+def _fragments(c, size, native, lanes=1):
     """Native operations reserve immediate-data space. Bulk writes rebalance."""
     if native:
         efficiency = 0.95 if c.soRoceWireEfficiency == -1 else c.soRoceWireEfficiency
@@ -127,7 +127,10 @@ def _fragments(c, size, native):
         wire = max(span + 10, wire_bytes(c, span, c.interNodeFabricType))
     else:
         total = wire_bytes(c, size, c.interNodeFabricType)
-        wire = ceildiv(total, ceildiv(total, min(c.rdmaMtu, c.bulkChunkSize)))
+        # The first hop to a different ordinal can use several private
+        # links. SendBulkWireTransferSizeImpl keeps a piece per device.
+        chunks = max(lanes, ceildiv(total, min(c.rdmaMtu, c.bulkChunkSize)))
+        wire = ceildiv(total, chunks)
         span = ceildiv(size, ceildiv(total, wire))
     count = ceildiv(size, span)
     tail = size - (count - 1) * span
@@ -178,9 +181,9 @@ class Flow:
         return self.ready + self.ack
 
 
-def _payload(c, size, native, read):
+def _payload(c, size, native, read, lanes=1):
     path = remote_path(c)
-    count, span, tail, wire, last = _fragments(c, size, native)
+    count, span, tail, wire, last = _fragments(c, size, native, lanes)
     src, dst = c.rdmaLocalAddress, c.rdmaRemoteAddress
     if read:
         src, dst = dst, src
@@ -233,7 +236,7 @@ def _outstanding(c, op, qps):
     return slots
 
 
-def _work(c, size, op, count, *, submission=None):
+def _work(c, size, op, count, *, submission=None, lanes=1):
     native = c.collective == "rdma"
     read = op == "read"
     start, cq, gap, qps = submission or _submission(c, count)
@@ -266,7 +269,7 @@ def _work(c, size, op, count, *, submission=None):
     else:
         if read and c.rdmaReadServiceNs:
             stages.append(Stage("responder", "rdma", c.rdmaReadServiceNs))
-        payload = _payload(c, size, native, read)
+        payload = _payload(c, size, native, read, lanes)
         stages.extend(payload.stages)
         if h2d:
             stages.append(Stage("H2D staging", "pcie", h2d))
@@ -300,7 +303,7 @@ def _work(c, size, op, count, *, submission=None):
     return flow, slots
 
 
-def batch(c, size, iterations, op):
+def batch(c, size, iterations, op, *, lanes=1):
     """Staging buffers are returned on completion, not on first transmission."""
     # Atomics and signals operate on a single word even when the benchmark
     # passes a large dataSize. Normalize before splitting staging buffers.
@@ -310,7 +313,7 @@ def batch(c, size, iterations, op):
         chunk = min(size, c.rdmaStagingChunkBytes) if c.rdmaDataPath == "staged" else size
     chunks = ceildiv(size, chunk)
     count = chunks * iterations
-    flow, slots = _work(c, chunk, op, count)
+    flow, slots = _work(c, chunk, op, count, lanes=lanes)
     if count == 1:
         return flow
     if op == "read" and c.rdmaDataPath == "staged":
@@ -356,7 +359,7 @@ def batch(c, size, iterations, op):
     extra = grouped + (count - 1) * period + ((count - 1) // slots) * gap
     partial = size % chunk
     if partial:
-        tail, _ = _work(c, partial, op, count)
+        tail, _ = _work(c, partial, op, count, lanes=lanes)
         # A partial request can overlap pipeline fill. It still consumes
         # its own service slot and cannot move any previous full WR.
         last_slot = period + (gap if (count - 1) % slots == 0 else 0)

@@ -208,7 +208,9 @@ class RingPorts:
         return end - train.service
 
 
-def mixed_ring(c, local, remote, passes, overhead, channels=1, reverse=True):
+def mixed_ring(
+    c, local, remote, passes, overhead, channels=1, reverse=True, *, relay=None, window=None
+):
     """Track a single host's distinct shard positions on a homogeneous ring.
 
     Adjacent nodes have identical schedules. A shard can start its return
@@ -229,8 +231,8 @@ def mixed_ring(c, local, remote, passes, overhead, channels=1, reverse=True):
     elif c.interNodeTopology == "host":
         trunks = [0] * min(passes, c.numNodes - 1)
     path = local_path(c)
-    proxy = None
-    if c.interNodeTopology in ("rail", "fullmesh") and g > 1:
+    proxy = relay
+    if not c.detailed and c.interNodeTopology in ("rail", "fullmesh") and g > 1:
         route = replace(path, lanes=1) if path.hops > 1 else path
         proxy = route.train(
             wire_bytes(c, max(1, c.dataSize // (c.ranks * channels)), c.interNodeFabricType)
@@ -256,6 +258,13 @@ def mixed_ring(c, local, remote, passes, overhead, channels=1, reverse=True):
         crosses = dst == channel if not phase else src == channel
         train = remote if crosses else local
         if crosses:
+            if window:
+                release = window.next_issue(now, src, phase)
+                if release > now:
+                    # Another direction can use the trunk before this
+                    # requester has a free queue entry.
+                    heappush(frontier, (release, src, channel, step))
+                    continue
             begin = max(now, nic[phase][src])
             if proxy:
                 begin = max(begin, ports.issue(now, src, phase, proxy, forwarded=True))
@@ -268,9 +277,15 @@ def mixed_ring(c, local, remote, passes, overhead, channels=1, reverse=True):
             begin = ports.issue(now, src, phase, local)
         if crosses and trunks:
             index = (dst if c.interNodeTopology == "leafspine" else phase) % len(trunks)
-            begin = max(begin, trunks[index])
-            trunks[index] = begin + train.service
+            # A slower DMA train can hide queueing on a faster trunk.
+            # Only the serialized bytes occupy the trunk, even if the
+            # NIC is still waiting for its final read completion.
+            wire = window.wire if window else train.service
+            trunks[index] = max(begin, trunks[index]) + wire
+            begin = max(begin, trunks[index] - train.service)
         end = begin + train.duration
+        if crosses and window:
+            window.observe(end, src, phase)
         if step + 1 == passes * length:
             finish = max(end, finish)
         else:

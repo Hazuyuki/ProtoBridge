@@ -81,7 +81,7 @@ print(prediction.as_dict())
 | Path | Supported examples and modeled constraints |
 |---|---|
 | Scale-up | `ring`, `switched` and `fullmesh` fabrics. Ring and full-mesh reductions and gathers, direct or rotating AllToAll, tree AllReduce, rooted Reduce and Broadcast, P2P, incast and fanout. Switched offloads include SHARP AllReduce and NVLS AllReduce/AllGather. |
-| Scale-out | RoCE or lossless ETH. Use `host`, `tor`, `rail`, `fullmesh`, `leafspine` or a `ring` with one rank per host. Shared uplinks, aligned rails, local proxies and destination fan-in affect the critical path. Multi-host ring schedules support `ring` and `ncclring` AllReduce. |
+| Scale-out | RoCE or lossless ETH. Use `host`, `tor`, `rail`, `fullmesh`, `leafspine` or a `ring` with one rank per host. Shared uplinks, aligned rails, local proxies and destination fan-in affect the critical path. Multi-host `ring` supports AllReduce, AllGather and ReduceScatter. Use `ncclring` for rotated AllReduce channels. |
 | Hierarchical | `algorithm=hierarchical` for AllReduce, ReduceScatter, AllGather and AllToAll. Select `intraNodeAlgorithm=ring` or `fullmesh` and `intraNodeTopology=switched` or `fullmesh` separately. Choose the remote path with `interNodeTopology`. |
 | RDMA | `startup`, `detailed` or `ibgda` submission. CPU or GPU initiation, `gpudirect`, `host` or `staged` payloads. Native `rdma` workloads support `write`, `read`, `send`, `write_imm`, `send_imm`, `signal`, `put_signal`, `fetch_add` and `compare_swap`. |
 | PCIe | Bandwidth-based service or Gen3–5 TLP service in detailed RDMA, isolated paths of mixed widths, GPU exchanges through PCIe switches, and a local collective with a PCIe inter-group phase. |
@@ -111,7 +111,7 @@ lanes. Each receiver accumulates effective bytes per channel, so an early
 fragment of the next step can advance the current one. On a shared uplink
 the last fragment waits for interleaved senders.
 
-This calculation budgets 2048 stripes across all channels. For longer
+With startup-only submission this calculation budgets 2048 stripes across all channels. For longer
 rings it compares matching positions in successive rotations, leaving the
 final drain out of the estimated period. Single-channel transfers, cases
 that cannot fit two sample rotations, detailed RDMA, FEC, credit-limited
@@ -183,6 +183,31 @@ TLP payloads with `rdmaCqModeration=1` use a buffer and copy schedule for
 full-mesh, rail and leaf-spine networks follow dependencies up to 8192
 requests in a phase and `min(rdmaQueueDepth, 256)` per rank. Larger
 exchanges use a steady-state service approximation.
+
+On a multi-host ring with detailed RoCE writes, one schedule represents
+the corresponding positions at all hosts. A slow DMA can keep the
+requester busy while another sender uses the trunk. Posted writes and
+outgoing read requests can contend on one PCIe port. The estimate of
+this wait depends on the read window, direction and active channels.
+In particular, a host switch can carry all the channels through one
+root link. For GPUDirect the traffic can stay on separate edge ports.
+The largest uncertainty comes from the ordering of simultaneous
+bidirectional DMA with a small number of tags.
+
+For staged rings, the model tracks up to 8192 writes at one host and
+256 chunks per boundary crossing. Longer payloads use two shorter
+transfers with the same final partial chunk to estimate the cost of
+additional staging cycles. If fewer than 24 chunks per crossing fit in
+the budget, the model uses bulk service rates instead. These schedules
+include queue occupancy, the reverse ACK path and an estimate of shared
+copy and PCIe occupancy. They do not resolve every TLP or CQ event.
+
+```bash
+python3 -m surrogate --algorithm=ncclring --collective=allreduce \
+  --numNodes=4 --gpusPerNode=4 --ringChannels=2 --interNodeTopology=rail \
+  --rdmaSubmission=detailed --rdmaDataPath=staged --pcieModel=tlp \
+  --pcieTopology=switch --dataSize=8388608
+```
 
 On a switched PCIe fabric, the GPU and NIC both write to the host. Their
 individual ingress links have separate credit windows. The last hop to
