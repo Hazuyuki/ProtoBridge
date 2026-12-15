@@ -479,6 +479,56 @@ def pressure_cases(seed, samples):
         )
 
 
+def staging_cases(seed, samples):
+    """Hold a workload fixed while varying queue depth or posted credits.
+
+    Keep each host's initial set of requests within its staging pool. A
+    nonzero launch override makes the transport effects easier to resolve.
+    Favor larger local groups and CPU issue to exercise simultaneous D2H
+    and NIC writes to the host.
+    """
+    rng = random.Random(seed)
+    pick = rng.choice
+    for _ in range(samples):
+        g = pick((2, 4, 4, 8, 8))
+        n = pick((3, 4))
+        op = pick(COLLECTIVES)
+        per_peer = int(2 ** rng.uniform(10, 15.3))
+        options = dict(
+            algorithm="hierarchical",
+            numNodes=n,
+            gpusPerNode=g,
+            interNodeTopology=pick(("host", "tor", "rail", "leafspine", "fullmesh")),
+            collective=op,
+            dataSize=per_peer * n * (1 if op == "allgather" else g),
+            startupDelay=1,
+            startupLL=1,
+            startupLL128=1,
+            startupSIMPLE=1,
+            interNodeStartup=1,
+            interNodeBandwidth=pick((200, 400, 800)),
+            interNodeLatency=pick((250, 950, 2500)),
+            rdmaInitiator=pick(("cpu", "cpu", "gpu")),
+            rdmaDataPath="staged",
+            rdmaSubmission="detailed",
+            rdmaStagingBufferBytes=1 << 20,
+            pcieModel="tlp",
+            pcieTopology="switch",
+            pcieGeneration=pick((4, 5)),
+            pcieLanes=pick((8, 16, 16)),
+        )
+        for queue, credits in ((32, 32), (64, 32), (128, 32), (64, 16), (64, 64)):
+            yield (
+                "hierarchical-rdma",
+                dict(
+                    options,
+                    pcieQueuePackets=queue,
+                    pciePostedHeaderCredits=credits,
+                    pciePostedDataCredits=credits * 16,
+                ),
+            )
+
+
 def packet_phases(flags):
     """Reference plan for equal shards, independent of the predicted stages."""
     n, g = flags["numNodes"], flags["gpusPerNode"]
@@ -772,6 +822,7 @@ def main(argv=None):
             "fixed-pcie",
             "fixed-collective",
             "pcie-pressure",
+            "staging-pressure",
         ),
         default="standard",
         help="Use fixed or randomized inputs. pcie-hierarchy and fixed-pcie sum packet phases",
@@ -833,7 +884,7 @@ def main(argv=None):
     )
     mesh = (
         None
-        if integrated or opts.suite == "fixed"
+        if integrated or opts.suite in ("fixed", "staging-pressure")
         else executable(opts.mesh, "build/src/gpu-cluster/examples", "pcie-exchange")
     )
     meta = dict(
@@ -861,6 +912,7 @@ def main(argv=None):
             COMPOSED: composed_cases,
             INTEGRATED: composed_cases,
             "pcie-pressure": pressure_cases,
+            "staging-pressure": staging_cases,
         }
         cases_iter = factory[opts.suite](opts.seed, opts.samples)
     matrix = list(integrated_cases(cases_iter) if integrated else cases_iter)

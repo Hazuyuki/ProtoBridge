@@ -118,6 +118,27 @@ def test_pressure_cases_use_aligned_reads_on_narrow_access_links(scripts):
         assert validate.predict(domain, flags)[0] > 0
 
 
+def test_staging_sweep_changes_only_queue_and_credit_windows(scripts):
+    validate, _ = scripts
+    cases = list(validate.staging_cases(941741, 4))
+    assert cases == list(validate.staging_cases(941741, 4))
+    assert len(cases) == 20
+    for start in range(0, len(cases), 5):
+        settings = set()
+        workloads = set()
+        for domain, flags in cases[start : start + 5]:
+            assert domain == "hierarchical-rdma"
+            assert flags["rdmaDataPath"] == "staged"
+            assert validate.predict(domain, flags)[0] > 0
+            q = flags.pop("pcieQueuePackets")
+            credits = flags.pop("pciePostedHeaderCredits")
+            assert flags.pop("pciePostedDataCredits") == 16 * credits
+            settings.add((q, credits))
+            workloads.add(json.dumps(flags, sort_keys=True))
+        assert settings == {(32, 32), (64, 32), (128, 32), (64, 16), (64, 64)}
+        assert len(workloads) == 1
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -127,6 +148,7 @@ def test_pressure_cases_use_aligned_reads_on_narrow_access_links(scripts):
         ["--suite", "fixed-pcie", "--sizes", str(256 << 20)],
         ["--suite", "fixed-collective", "--sizes", str(256 << 20)],
         ["--suite", "pcie-pressure", "--sizes", "1024"],
+        ["--suite", "staging-pressure", "--sizes", "1024"],
     ],
 )
 def test_incompatible_matrix_arguments(scripts, tmp_path, options):
