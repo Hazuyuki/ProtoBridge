@@ -4,6 +4,16 @@ This section lists user-visible ProtoBridge changes. Per-round review notes and
 development checkpoints are retained in Git history. The bundled ns-3 change
 history follows below.
 
+## Multi-domain latency surrogate
+
+- Added a simulator-style Python API and `python3 -m surrogate` for lossless
+  scale-up, scale-out, hierarchical, RDMA and PCIe schedules. Predictions
+  expose the critical path in stages. Existing theory factories remain available.
+- Added mixed-width PCIe paths, cyclic peer exchanges, ordered striped
+  writes and a single-run example for local GPU and PCIe collectives.
+- Added paired ns-3 validation by domain, transaction count checks and a
+  separate calibration and holdout test for striped PCIe writes.
+
 ## Documentation and examples
 
 - Added one documentation index and one example catalog.

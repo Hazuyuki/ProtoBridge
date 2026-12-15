@@ -7,7 +7,8 @@ below use that application or show how to call the module from C++.
 ```bash
 ./ns3 configure --enable-examples --enable-tests -d debug
 ./ns3 build gpu-cluster-sim gpu-cluster-example ring-topology-example \
-  hybrid-cluster-example protocol-profile-demo custom-network-topology custom-pcie-topology
+  hybrid-cluster-example protocol-profile-demo custom-network-topology custom-pcie-topology \
+  pcie-exchange
 ```
 
 The C++ examples require `--enable-examples`. Several experiment scripts call
@@ -31,7 +32,8 @@ custom network and PCIe examples below.
 | `hybrid-cluster-example` | Connect GPU fabrics through Ethernet gateways. |
 | `protocol-profile-demo` | Load a `.profile` and inspect the protocol/FEC/credit bundle; no traffic is simulated. |
 | `custom-network-topology` | Wire a four-endpoint, two-switch RoCE graph; install routes and run concurrent Writes, optionally with PCIe TLP execution. |
-| `custom-pcie-topology` | Connect GPU/NIC/root/switch nodes explicitly and execute PCIe reads/writes. |
+| `custom-pcie-topology` | Execute PCIe reads and writes across two switches with configurable generation and link widths. |
+| `pcie-exchange` | Run cyclic peer transfers or ordered striped writes on a mesh of PCIe switches. |
 
 ```bash
 ./ns3 run "gpu-cluster-example --numGpus=2 --numPackets=4" --no-build
@@ -40,6 +42,7 @@ custom network and PCIe examples below.
 ./ns3 run "protocol-profile-demo --profile=configs/protocol_profiles/h200-ll128.profile" --no-build
 ./ns3 run "custom-network-topology --pcieModel=tlp" --no-build
 ./ns3 run "custom-pcie-topology --bytes=4096" --no-build
+./ns3 run "pcie-exchange --switches=4 --ranksPerSwitch=8 --accessLanes=8 --trunkLanes=16 --bytes=4096" --no-build
 ```
 
 ## Runnable configurations
@@ -86,6 +89,56 @@ and `ibgda-roce.profile`. See [Configuration](../../doc/CONFIG_GUIDE.md) for
 precedence and authoring, [RDMA](../../doc/RDMA.md) for operations and memory
 paths, and [PCIe](../../doc/PCIE.md) for TLP settings. RDMA/IBGDA example costs
 are illustrative; the calibration guide records which other inputs are fitted.
+
+## Schedule validation
+
+The validation scripts use the Python standard library and discover
+**release** binaries. For other builds, specify the executable paths
+with `--sim`, `--chain` and `--mesh` as applicable. Use separate output
+directories. The one-sample runs below are smoke tests.
+
+```bash
+./ns3 configure --enable-examples --enable-tests -d release
+./ns3 build gpu-cluster-sim custom-pcie-topology pcie-exchange pcie-collective
+python3 examples/gpu-cluster/validate_surrogate.py --samples 1 --output-dir /tmp/pb-schedules
+python3 examples/gpu-cluster/validate_surrogate.py --suite pcie-collective \
+  --samples 1 --output-dir /tmp/pb-pcie-groups
+python3 examples/gpu-cluster/validate_surrogate.py --suite pcie-hierarchy \
+  --samples 1 --output-dir /tmp/pb-pcie-phases
+python3 examples/gpu-cluster/calibrate_striped_pcie.py --output-dir /tmp/pb-striped
+```
+
+The standard suite pairs each estimate with one packet run. For the same
+sample count and seed, `pcie-collective` runs the GPU and PCIe phases in a
+single simulation and `pcie-hierarchy` sums separate packet runs at explicit
+barriers. The striped test builds a curve from the ordered-write example
+and checks other sizes for that layout.
+
+Use `--suite fixed` for fixed local and inter-host links. Use
+`--suite fixed-collective` for GPU and PCIe transfers and `fixed-pcie`
+for the same schedules split at barriers. The following command selects
+three sizes around 8 MiB. Omit `--sizes` to sweep 1 KiB through 32 MiB.
+
+```bash
+python3 examples/gpu-cluster/validate_surrogate.py --suite fixed-collective \
+  --sizes 7340032 8388608 9437184 --timeout 3600 --output-dir /tmp/pb-fixed-groups
+```
+
+`--suite pcie-pressure` concentrates aligned reads on narrow access links.
+`--suite staging-pressure` varies the PCIe queue depth and posted credits
+for each of `--samples` staged RDMA workloads. Each workload gives five
+packet runs. The queue depths are 32, 64 and 128 packets at 32 header
+credits. The other two runs use 16 and 64 header credits at depth 64.
+All runs have enough posted data credits for one 256-byte payload per
+header credit.
+
+Every validation suite writes `points.csv` and `summary.json`. A failure
+to complete or a failed accuracy check returns a nonzero exit code. Set
+`--jobs 1` when comparing wall times. `median_pair_speedup` is the median
+of the ns-3 wall time divided by prediction time on each input. It includes
+starting the simulator process. See the
+[validation conditions](../../doc/CALIBRATION.md#schedule-model-against-ns-3)
+for full commands and the interpretation of results.
 
 ## Reference comparisons
 

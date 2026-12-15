@@ -1,16 +1,289 @@
 # Latency surrogate
 
-The Python surrogate estimates collective and point-to-point communication
-latency in microseconds. Build a model once, then call `predict()` with the
-operation, algorithm, size and GPU count. Optional inputs describe topology,
-credits, errors and competing traffic.
+A lossless schedule model follows ProtoBridge's collective, network and
+memory paths. It takes the simulator's parameter names and returns an
+estimate of the completion time. It runs in Python without a simulator
+binary, a trace or a model checkpoint. A separate **optional** model for
+ordered striped PCIe writes uses samples for one specific layout.
 
-The required `collective` argument selects `allreduce`, `allgather`, `alltoall`
-or `sendrecv`; the schedule is selected separately. Calibration and accuracy
-conditions are recorded in [CALIBRATION.md](CALIBRATION.md). The equations are
-[below](#mechanism-equations).
+For the existing H200 presets and wire-rate factories, jump to
+[original theory](#original-wire-rate-and-h200-theory). See
+[schedule validation](CALIBRATION.md#schedule-model-against-ns-3) for the
+packet references, supported range of the comparisons and outliers.
+
+## Schedule quickstart
+
+Use Python 3.10 or newer from the repository root. The schedule API and CLI
+use the standard library. List accepted fields and defaults with
+`python3 -m surrogate --help`. These examples print JSON.
+
+```bash
+# 8 GPUs on a local switch
+python3 -m surrogate --numGpus=8 --topology=switched --algorithm=ring \
+  --collective=allreduce --dataSize=16777216
+
+# One GPU per host on a two-spine fabric
+python3 -m surrogate --numNodes=4 --gpusPerNode=1 --interNodeTopology=leafspine \
+  --interNodeSpines=2 --collective=p2p --dataSize=1048576
+
+# Four hosts, eight GPUs per host, dense cross-host exchange
+python3 -m surrogate --numNodes=4 --gpusPerNode=8 --algorithm=hierarchical \
+  --collective=alltoall --dataSize=33554432
+
+# A native GPU-initiated Read with PCIe transactions
+python3 -m surrogate --numNodes=2 --gpusPerNode=1 --interNodeTopology=host \
+  --collective=rdma --algorithm=p2p --rdmaOperation=read --rdmaInitiator=gpu \
+  --rdmaSubmission=detailed --pcieModel=tlp --dataSize=1048576
+```
+
+```python
+from surrogate import Scenario, Surrogate, estimate
+
+model = Surrogate(numNodes=2, gpusPerNode=8, interNodeTopology="host",
+                  algorithm="hierarchical", collective="allreduce")
+result = model.estimate(256 << 20)
+assert result.total_ns == sum(s.duration_ns for s in result.stages)
+for stage in result.stages:
+    print(stage.name, stage.domain, stage.protocol, stage.duration_ns, stage.startup_ns)
+
+# Overrides apply to a single call. predict() returns microseconds.
+times_us = [model.predict(1 << i, collective="alltoall") for i in range(12, 27)]
+prediction = estimate(Scenario(topology="fullmesh", numGpus=8, dataSize=1 << 20))
+print(prediction.as_dict())
+```
+
+- `Surrogate(**flags)` accepts named arguments and numeric strings as
+  produced by command-line tools. `estimate(Scenario(...))` accepts a
+  typed immutable scenario. No arguments are forwarded to a shell.
+- `total_ns` is the sum of non-overlapping critical-path stages. A stage's
+  `startup_ns` is **included** in its `duration_ns`. A stage can contain
+  concurrent transfers. Adding busy times from all GPUs would overcount it.
+  `total_us` and `predict()` convert ns to µs once.
+- Use `numGpus` for one host. With `numNodes > 1`, the rank count is
+  `numNodes * gpusPerNode`. Network rates are in decimal Gbit/s, sizes
+  in bytes and delays in ns. See [configuration](CONFIG_GUIDE.md) for
+  parameter meanings.
+- Pass the same `dataSize` as `gpu-cluster-sim`. For equal-count AllToAll
+  with `R` ranks and a `D`-byte input per rank, each peer owns `D/R` bytes,
+  including the self shard. The rank sends `(R−1)D/R` bytes to other ranks.
+  Divide that by the **whole** operation time for external payload rate per
+  rank. This excludes headers, retries and the local copy. For P2P, the
+  size is per transfer. In standalone PCIe exchanges it is **per pair**.
+- `Surrogate(protocolConfig="configs/protocol_configs/h200-ring-allreduce.cfg",
+  numGpus=8)` loads a stack and operation. Profile and operation fields
+  take precedence over like-named constructor and query fields. Supply
+  cluster dimensions and topology separately. Only the supported stack,
+  collective and transfer stencil forms are parsed. The validation matrix
+  exercises the 17 bundled lossless programs.
+
+## Schedule coverage
+
+| Path | Supported examples and modeled constraints |
+|---|---|
+| Scale-up | `ring`, `switched` and `fullmesh` fabrics. Ring and full-mesh reductions and gathers, direct or rotating AllToAll, tree AllReduce, rooted Reduce and Broadcast, P2P, incast and fanout. Switched offloads include SHARP AllReduce and NVLS AllReduce/AllGather. |
+| Scale-out | RoCE or lossless ETH. Use `host`, `tor`, `rail`, `fullmesh`, `leafspine` or a `ring` with one rank per host. Shared uplinks, aligned rails, local proxies and destination fan-in affect the critical path. Multi-host ring schedules support `ring` and `ncclring` AllReduce. |
+| Hierarchical | `algorithm=hierarchical` for AllReduce, ReduceScatter, AllGather and AllToAll. Select `intraNodeAlgorithm=ring` or `fullmesh` and `intraNodeTopology=switched` or `fullmesh` separately. Choose the remote path with `interNodeTopology`. |
+| RDMA | `startup`, `detailed` or `ibgda` submission. CPU or GPU initiation, `gpudirect`, `host` or `staged` payloads. Native `rdma` workloads support `write`, `read`, `send`, `write_imm`, `send_imm`, `signal`, `put_signal`, `fetch_add` and `compare_swap`. |
+| PCIe | Bandwidth-based service or Gen3–5 TLP service in detailed RDMA, isolated paths of mixed widths, GPU exchanges through PCIe switches, and a local collective with a PCIe inter-group phase. |
+
+### Wire time and dependencies
+
+The model first builds a schedule, then computes the service and flight
+time of each message train. It uses the configured links, lanes, chunks,
+switch delays, protocol expansion, FEC and credit windows. A saturated
+pipeline pays the fill time once, plus the bottleneck's serialization and
+exposed stalls. The model shares a port across transfers that use it.
+Ring slices, tree dependencies, multi-channel crossings and staging buffers
+can serialize work that the raw link rates alone would allow to overlap.
+
+On a switched NCCL ring, the channels share transmit ports and the spray
+cursor. A partial stripe can shift the next assignment. Where necessary,
+the model schedules at most 1024 groups of stripes at a representative
+rank and extends the observed cadence. A multi-host ring reserves local
+lanes and actual uplinks. Opposite directions can use different uplinks
+at the transition from ReduceScatter to AllGather.
+
+For NCCL, LL carries 64 bytes per 128 wire bytes and LL128 carries 120 per
+128. SIMPLE uses `protocolWireEfficiency`. `forceProtocol` values 1, 2 and
+3 select LL, LL128 and SIMPLE where supported. The NCCL grouped AllToAll
+path uses the peer shard and channel count. The MCCL model uses SIMPLE on
+the wire. To exercise ProtoBridge's local MCCL AllToAll dispatch, use
+`protocolModel=ns3::McclProtocolModel`, `fabricType=MetaXLink`, a switched
+or full-mesh topology and an equal shard per rank. Use
+`mcclOptimizationA2A=0` or `mcclOptimizationA2A=1` together with
+`mcclAllToAllDispatch=grouped_p2p` for the latter setting.
+
+For equal shards with `N` groups of `G` ranks and `R=N·G`, the hierarchy
+uses the following chunk sizes. Local ring service may combine several
+chunks into one transfer. The packet workloads can round final chunks
+for non-divisible sizes on the network path.
+
+| Collective | First local phase | Inter-group traffic | Last local phase |
+|---|---|---|---|
+| AllReduce | ReduceScatter, `D/G` | ReduceScatter then AllGather, each `D/R` per remote group on the matching rail | AllGather, `D/G` |
+| ReduceScatter | ReduceScatter, `D/R` | `D/R` per remote group on the matching rail | — |
+| AllGather | AllGather, `D/R` | `D/N` per remote group on the matching rail | — |
+| AllToAll | AllToAll, `D/R` | `D/R` to each remote rank | — |
+
+Local hierarchical phases explicitly send SIMPLE. Startup and exposed
+reduction costs can still select protocol-specific tables. This distinction
+matters at size thresholds. The model uses configuration values, including
+any startup and throughput parameters already present in a loaded profile.
+The schedule validation does not fit an efficiency or startup table by GPU
+or collective.
+
+Detailed RoCE submission models WQE construction, batching, doorbells,
+DMA, network work and completion observation. The exposed CQ tail appears
+after overlapping work. For staged traffic, source buffers become reusable
+at CQ observation and destination buffers after the H2D copy. Native staged
+TLP payloads with `rdmaCqModeration=1` use a buffer and copy schedule for
+2–8192 work requests. Hierarchical staged TLP exchanges on host, ToR,
+full-mesh, rail and leaf-spine networks follow dependencies up to 8192
+requests in a phase and `min(rdmaQueueDepth, 256)` per rank. Larger
+exchanges use a steady-state service approximation.
+
+On a switched PCIe fabric, the GPU and NIC both write to the host. Their
+individual ingress links have separate credit windows. The last hop to
+the host has a single window. During a synchronized upload, posted writes
+can fill the switch and leave a queue at the inputs. The model estimates
+how long a CPU-initiated work descriptor fetch and payload read wait to
+enter the switch. A GPU doorbell follows its requester's uploads.
+When the whole dense exchange fits the staging pool and each peer needs
+one request, the GPU model also estimates a continuous pipeline from the
+issue rate, service on each PCIe direction and network time. This limits
+gaps introduced by scheduling whole requests. The approximation is less
+reliable when only part of a transfer overlaps or a buffer turns over.
+
+For a standalone `pcie_transfer` write to a switched host, leave
+`ingress_ports=1` for an isolated writer. For concurrent writing
+endpoints, the optional count adjusts the ingress credit bound. The
+returned time covers one sender. Sharing of the common link must still
+be scheduled across all writers, as in the staged model.
+
+In inter-host full mesh and rail networks, equal local ordinals communicate
+directly. Other pairs use the local GPU matching the destination ordinal
+as a proxy, with local hops for data and the returning acknowledgment.
+Full mesh has a private path per remote host. Rail shares the outbound
+port for that ordinal. Leaf-spine traffic shares uplinks by destination
+ordinal modulo the spine count. A shared host trunk can interleave packets
+for several receiving GPUs. The schedule carries the first packet times
+through to the receiver to account for cut-through overlap.
+
+## PCIe estimates
+
+```bash
+# MRd and CplD across x16, x8, x16 links, from the requester outward
+python3 -m surrogate --pcieTransfer=read --pcieGeneration=5 \
+  --pcieLinkLanes=16,8,16 --dataSize=65536
+
+# 4 PCIe switches with 8 endpoints each, 4 KiB per remote pair
+python3 -m surrogate --pcieExchange=write --numNodes=4 --gpusPerNode=8 \
+  --pcieGeneration=5 --pcieLanes=8 --pcieTrunkLanes=16 --dataSize=4096
+
+# Match the pcie-collective example in the PCIe guide, 1 MiB per rank
+python3 -m surrogate --pcieHierarchy=read --collective=allreduce \
+  --numNodes=4 --gpusPerNode=8 --pcieLanes=8 --pcieTrunkLanes=16 --dataSize=1048576
+```
+
+- `pcie_transfer(scenario, "read", size, link_lanes=(16, 8, 16))` predicts
+  an isolated DMA. `duration_ns` includes the first transaction's flight.
+  `service_ns` estimates sustained service for concatenating trains. With
+  no explicit path it uses `pcieTopology` and the host/endpoint target.
+- `pcie_exchange(scenario, "write", bytes_per_peer, trunk_lanes=16)`
+  estimates the `pcie-exchange` example. Use `pattern="aligned"` for one
+  peer with the same local rank in every remote group. The default
+  `"alltoall"` rotates over all remote ranks, or every other GPU when there
+  is just one switch. Counts are across all endpoints. Latency is for the
+  full exchange through the last barrier.
+- `pcie_hierarchy(scenario, "read", trunk_lanes=16)` replaces the remote
+  network stages by synchronized PCIe exchanges. It requires a hierarchical
+  workload with equal rank shards. Each local fabric runs independently.
+  `pcie-collective` runs all groups on a common ns-3 timeline and keeps the
+  links alive across barriers. A second reference sums separate local and
+  PCIe packet runs at those barriers. Both use direct GPU transfers with
+  no NIC, RDMA launch or overlap across phases.
+
+`--pcieHierarchy` and `Scenario.pcie_collective(**options)` use the
+[pcie-collective example](PCIE.md#pcie-examples) defaults. These include
+two groups of four GPUs, 65536 bytes, full mesh, MCCL SIMPLE, 225 Gbit/s
+and 135 ns per link. An explicit `startupDelay` (3500 ns by default)
+applies to **each** local injector, including the final AllGather of
+AllReduce. With no explicit launch (`startupDelay=0`), estimates use
+the configured protocol tables. Other hierarchical network workloads
+retain the first-phase override behavior of `gpu-cluster-sim`.
+
+TLP accounting respects DWORD padding, 4 KiB pages, maximum request and
+payload sizes, completion boundaries and MRd/CplD directions. The model
+counts repeated pages together. It estimates link serialization, tag and
+credit windows, ACK/UpdateFC traffic, replay-buffer capacity and shared
+trunks. Under simultaneous reads, requests and completions can compete on
+the same link. In a PCIe exchange, `read_contention_ns` reports the
+additional delay assigned to exposed request/completion contention. It
+is included in `duration_ns`.
+
+At a shared switch input, one read can delay later reads to **other**
+outputs. When the initial tag window can fill the queue and each read
+has one completion, the aligned exchange can use a bounded port schedule.
+It follows the request order, tag reuse and the timing of ACKs and credit
+returns at one representative group. It samples up to 256 requests per GPU
+and two rotations, preserving the short final completion. Longer transfers
+reuse the cadence after the first third of that sample. This costs more
+than a train estimate but bounds work independently of message size.
+The train model still handles groups with more than 32 endpoints,
+multi-completion requests, small replay buffers, saturated trunks and
+rotating peer ordinals. Both approximations can miss the timing and
+arbitration order of individual ports in the [packet model](PCIE.md).
+
+### Optional ordered striped writes
+
+This separate schedule sends a stripe to every peer in rank order before
+the next stripe. Each batch ends with one notification per ordered pair
+and a barrier. Use the calibration script to build a curve with the
+`pcie-exchange` binary, then query that curve without ns-3.
+
+```bash
+python3 examples/gpu-cluster/calibrate_striped_pcie.py --output-dir /tmp/pb-striped \
+  --switches=4 --ranksPerSwitch=8 --generation=5 --accessLanes=8 --trunkLanes=16 \
+  --roundBytes=32768 --stripeBytes=512
+python3 -m surrogate --pcieStriped=/tmp/pb-striped/curve.json --dataSize=12288
+```
+
+Use a whole number of stripes per peer. `StripedWrites.from_dict` accepts
+the decoded JSON. The curve stores measured times for powers of two in
+stripes up to one full round, including the round boundary. A query adds
+the full rounds and interpolates only the leftover payload within a round.
+The test excludes anchor sizes from the residuals. Rebuild the curve for
+any change to the layout, generation, timing, MPS, round or stripe size.
+The analytical schedules above do not read this file.
+
+## When to run the packet simulator
+
+Use ns-3 for loss, retransmission, RNR, arbitrary custom graphs, packet
+traces or detailed queue behavior. The schedule model assumes successful
+delivery, no competing jobs and no loss. It treats nominal profile BER as
+error free and rejects explicit LLR profiles. Use `voqDropThreshold=0`
+for lossless Ethernet comparisons and check actual drops and completion
+status even with that setting. A finite estimate cannot certify that a
+switch queue is large enough. The main synthetic traffic sweeps set
+`switchVoqDepth=65536` to avoid overflowing VOQs. See the
+[queue example](CALIBRATION.md#schedule-model-against-ns-3) for the
+impact of a smaller depth. The inter-host ring requires one rank per
+host. Detailed RDMA tree and rooted pipelines are outside this model.
+
+An estimate follows the configured ProtoBridge schedule. It makes no
+claim about which protocol or algorithm a particular library version
+selects on a physical GPU. Recheck a proposed design with packet execution,
+especially near changes in protocol, fan-in, tag pressure or staging reuse.
 
 ---
+
+## Original wire-rate and H200 theory
+
+The rest of this guide describes the factories in
+`surrogate.theory.whitebox_surrogate_v2`. Their `predict()` interface,
+defaults and [mechanism equations](#mechanism-equations) are unchanged.
+The required `collective` argument selects `allreduce`, `allgather`,
+`alltoall` or `sendrecv`. The schedule is selected separately.
 
 ## 1. Quickstart
 
@@ -369,9 +642,10 @@ can lie above or below packet simulation; accuracy depends on the calibration,
 credit window and topology. Use [CALIBRATION.md](CALIBRATION.md) for provenance
 and use packet simulation to check configurations selected by the surrogate.
 
-NIC firmware, switch queue dynamics, GPU instructions, and the stateful
-RDMA/PCIe submission model are outside this analytical model. Selecting IBGDA
-or TLP execution in ns-3 does not add those mechanisms to surrogate predictions.
+NIC firmware, switch queue dynamics, GPU instructions and stateful RDMA/PCIe
+submission are outside these original theory factories. For analytical
+estimates of RDMA submission and TLP timings, use the
+[schedule API](#schedule-quickstart).
 
 
 ## Tests

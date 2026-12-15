@@ -21,6 +21,64 @@ PCIe controls work as CLI flags and profile/`[stack]` keys. Apply the
 common [configuration precedence](CONFIG_GUIDE.md#configuration-precedence)
 when switching an existing profile to `pcieModel=tlp`.
 
+## PCIe examples
+
+Enable examples at configure time. The following runs use established links
+and endpoint memories with zero service delay.
+
+```bash
+./ns3 build custom-pcie-topology pcie-exchange pcie-collective
+./ns3 run "custom-pcie-topology --generation=5 --nicLanes=16 --trunkLanes=8 --gpu0Lanes=16 --gpu1Lanes=4 --bytes=65536" --no-build
+./ns3 run "pcie-exchange --switches=4 --ranksPerSwitch=8 --accessLanes=8 --trunkLanes=16 --generation=5 --operation=read --pattern=aligned --bytes=4096" --no-build
+./ns3 run "pcie-exchange --switches=2 --ranksPerSwitch=4 --pattern=striped --stripeBytes=512 --roundBytes=32768 --bytes=12288" --no-build
+./ns3 run "pcie-collective --collective=allreduce --numNodes=4 --gpusPerNode=8 --dataSize=1048576 --pcieHierarchy=read --pcieLanes=8 --pcieTrunkLanes=16" --no-build
+```
+
+`custom-pcie-topology` reads `bytes` from GPU0 across two switches into the
+NIC, then writes the same amount from the NIC to GPU1 on its local switch.
+The read uses the NIC, trunk and GPU0 widths. The write uses the NIC and GPU1
+widths. Both transfers use `generation` (3, 4 or 5) and `switchNs`.
+
+`pcie-exchange` gives each group one switch and each switch pair a shared
+full-duplex trunk. `bytes` is payload **per ordered pair**, with a maximum of
+64 MiB. One switch exchanges with every other endpoint. With several
+switches, only pairs in different groups participate.
+
+| `pattern` | Participants and completion barrier |
+|---|---|
+| `alltoall` | Each rank targets one peer at a time. Rotate groups and ordinals, waiting for everyone after each rotation. |
+| `aligned` | Each rank targets the same ordinal in each remote group. Wait between groups. |
+| `striped` | Each source issues posted writes in ascending peer order for each stripe, then a one-byte notification per peer. Wait after each batch of up to `roundBytes` per peer. |
+
+The first two schedules support `operation=read` or `write`. The striped
+schedule uses writes, stripes that divide 4096 and whole stripes per round
+(the final payload can end early). Its notification TLPs contribute to
+`writeTlps` and `tlpHops`. `completedNs` ends at final data or notification
+delivery. Pending ACK and credit events drain before the program checks
+`status`. Use the [surrogate](SURROGATE.md#pcie-estimates) for estimates and
+the [validation guide](CALIBRATION.md#schedule-model-against-ns-3) for the
+scope of each comparison.
+
+`pcie-collective` adds independent local GPU fabrics to the PCIe mesh.
+Use `numNodes` switch groups of `gpusPerNode` ranks. `dataSize` is the
+full input or output per rank and must divide into equal shards. Each
+group uses MCCL SIMPLE and a full-mesh injector on either direct or
+switched local links. Groups run concurrently. The last local completion
+starts the inter-group rounds, using `pcieHierarchy=read` or `write`.
+Each PCIe peer transfer is limited to 64 MiB.
+
+| Operation | Local work | Inter-group rounds |
+|---|---|---|
+| AllGather | Gather the group's shards. | Send one concatenated group buffer to each matching ordinal. |
+| ReduceScatter | Reduce and scatter within each group. | Send one shard to each matching ordinal. |
+| AllReduce | ReduceScatter before PCIe, AllGather after it. | Two aligned passes on the same links. |
+| AllToAll | Concurrent local exchange. | Send one shard to every remote rank. |
+
+The example reports `simTimeNs` at the final data callback. It also
+reports `localNs`, `pcieNs`, the GPU packet count, drops and PCIe counts.
+This is a synthetic schedule with explicit phase barriers. It models
+direct peer traffic without a NIC and makes no hardware calibration claim.
+
 ## Paths and shared resources
 
 Each simulated host owns one PCIe fabric. The default `pcieTopology=switch`

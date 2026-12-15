@@ -99,9 +99,18 @@ C++ examples, including explicit links and forward/return routes.
 The [example catalog](examples/gpu-cluster/README.md) lists every project C++
 example, runnable configuration, sweep and plotting script.
 
-The surrogate's Python API and mechanism equations are in
-[the surrogate guide](doc/SURROGATE.md). It predicts interconnect latency;
-stateful RDMA/PCIe submission remains part of packet simulation.
+Use `python3 -m surrogate` from the repository root to estimate a lossless
+schedule without building ns-3. For example, this reports the local and
+remote stages of a 32-rank AllToAll in ns and the total in ns and µs.
+
+```bash
+python3 -m surrogate --numNodes=4 --gpusPerNode=8 --algorithm=hierarchical \
+  --collective=alltoall --dataSize=33554432
+```
+
+The [surrogate guide](doc/SURROGATE.md) describes the simulator-style Python
+API, scale-up and scale-out paths, RDMA and PCIe estimates, validation tools
+and the original wire-rate and H200 models.
 
 ## Repository layout
 
@@ -140,9 +149,9 @@ Record the Git commit and resolved configuration with reported results.
 
 GPU kernel execution, device firmware and application compute are represented
 by configured costs or upper-simulator ready times. PCIe TLP execution covers
-error-free Gen3–5 traffic on established links. The analytical surrogate has
-its own scope; selecting detailed RDMA/PCIe does not add those state machines
-to its predictions.
+error-free Gen3–5 traffic on established links. The schedule surrogate
+approximates RDMA submission and PCIe transaction timing. Use packet
+simulation for event traces, flow-control interactions and loss recovery.
 
 ## Support and contributions
 
