@@ -314,6 +314,92 @@ def test_against_packet_time(flags):
     compare(flags)
 
 
+@pytest.mark.parametrize(
+    "topology,ranks,channels,lanes,rate,size",
+    [
+        ("fullmesh", 4, 4, 2, 400, 5 << 20),
+        ("ring", 8, 4, 4, 400, 17 << 20),
+        ("switched", 8, 2, 8, 160, 22 << 20),
+        ("switched", 16, 16, 8, 225, 1 << 18),
+    ],
+)
+def test_local_ring_channels_share_the_spray_cursor(topology, ranks, channels, lanes, rate, size):
+    flags = dict(
+        algorithm="ncclring",
+        topology=topology,
+        numGpus=ranks,
+        ringChannels=channels,
+        linksPerGpu=lanes,
+        numLanes=lanes,
+        bandwidth=rate,
+        latency=135,
+        dataSize=size,
+        bulkChunkSize=1 << 17,
+        startupDelay=1,
+    )
+    compare(flags, limit=0.01)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        dict(
+            numNodes=3,
+            gpusPerNode=2,
+            algorithm="ring",
+            interNodeTopology="leafspine",
+            interNodeSpines=2,
+            bandwidth=225,
+            dataSize=32 << 20,
+        ),
+        dict(
+            numNodes=4,
+            gpusPerNode=4,
+            algorithm="ncclring",
+            interNodeTopology="fullmesh",
+            intraNodeTopology="fullmesh",
+            numLanes=2,
+            bandwidth=160,
+            dataSize=18 << 20,
+        ),
+    ],
+)
+def test_ring_with_slow_local_links(layout):
+    flags = dict(
+        layout,
+        interNodeBandwidth=400,
+        interNodeLatency=950,
+        latency=135,
+        linksPerGpu=1,
+        bulkChunkSize=1 << 17,
+        startupDelay=1,
+    )
+    compare(flags, limit=0.01)
+
+
+@pytest.mark.parametrize(
+    "topology,nodes,spines",
+    [("host", 2, 0), ("host", 3, 0), ("leafspine", 3, 2), ("leafspine", 3, 3)],
+)
+def test_ring_reversal_overlap(topology, nodes, spines):
+    """The two directions use one uplink only for the first and last layouts."""
+    flags = dict(
+        algorithm="ring",
+        numNodes=nodes,
+        gpusPerNode=4,
+        interNodeTopology=topology,
+        interNodeSpines=spines,
+        interNodeBandwidth=100,
+        interNodeLatency=10000,
+        linksPerGpu=24,
+        bandwidth=400,
+        bulkChunkSize=1 << 20,
+        startupDelay=1,
+        dataSize=32 << 20,
+    )
+    compare(flags, limit=0.01)
+
+
 @pytest.mark.parametrize("topology", ["leafspine", "rail", "fullmesh"])
 @pytest.mark.parametrize("path", ["gpudirect", "host", "staged"])
 @pytest.mark.parametrize("op", ["allgather", "alltoall"])
