@@ -493,6 +493,30 @@ def test_completion_queue_behind_initial_read_burst(size):
     )
 
 
+@pytest.mark.parametrize(
+    "n,g,delay,size",
+    [(3, 7, 100, 3839), (3, 4, 20, 63370), (4, 4, 20, 63370)],
+)
+def test_mesh_read_window_and_narrow_access_links(n, g, delay, size):
+    # The first train stops before filling the tag window. The others
+    # recycle tags over both one-way and opposite-pair rotations.
+    mesh_result(
+        dict(
+            bytes=size,
+            operation="read",
+            pattern="aligned",
+            switches=n,
+            ranksPerSwitch=g,
+            generation=3,
+            switchNs=delay,
+            accessLanes=4,
+            trunkLanes=32,
+            mps=256,
+            mrrs=256,
+        )
+    )
+
+
 @pytest.mark.parametrize("op", validation.COLLECTIVES)
 @pytest.mark.parametrize("transfer", ["write", "read"])
 def test_pcie_hierarchy_against_barrier_separated_packet_runs(op, transfer):

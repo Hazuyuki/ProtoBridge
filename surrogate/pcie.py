@@ -293,15 +293,15 @@ def _mesh_port(c, size, read, lanes, flows, *, trunk=False, bidirectional=True):
     return head, total + wait, mrd
 
 
-def _read_contention(c, single, flows, edge, trunk, bidirectional):
+def _read_contention(c, single, flows, access_port, trunk_port, bidirectional):
     """Estimate lost overlap when MRds and returning CplDs meet at an edge.
 
     A switch returns the ingress credit when the frame *leaves* the
     egress queue. Under simultaneous reads, the two access links and two
     trunk directions can each be waiting for the next port. Approximate
     the blocked fraction by spreading excess read demand over those four
-    queues. Several CplDs per MRd dilute request contention. Only the
-    part of a train after filling one queue incurs this steady-state cost.
+    queues. Several CplDs per MRd dilute request contention. Estimate
+    steady-state pressure after the initial request burst.
 
     This is a queueing approximation, not a simulation of FC timer phases.
     Bound the penalty by the overlap possible on the directed ports.
@@ -311,10 +311,33 @@ def _read_contention(c, single, flows, edge, trunk, bidirectional):
     if requests * flows <= capacity:
         return 0
     window = min(c.pcieMaxReadBytes, c.pcieCompletionBufferBytes)
-    tags = min(c.pcieTags, window // min(c.pcieMrrs, window))
+    tags = min(requests, c.pcieTags, window // min(c.pcieMrrs, window))
     demand = tags * flows * requests / single.completion_tlps
     blocked = min(1, max(0, demand - capacity) / (4 * capacity))
-    occupied = 1 - capacity / (requests * flows)
+    if not blocked:
+        return 0
+    head, edge, mrd = access_port
+    trunk_head, trunk, trunk_mrd = trunk_port
+    # Each GPU can issue requests until the first peer needs the same
+    # access port for a completion. On average half this initial burst
+    # precedes contention. The first queue must also have had time to fill.
+    flight = 3 * c.pcieLinkLatencyNs + 2 * c.pcieSwitchLatencyNs + 2 * mrd + trunk_mrd
+    burst = min(tags, flight / mrd)
+    occupied = 1 - max(capacity / flows, burst / 2) / requests
+
+    load = flows * trunk_head / (head + mrd)
+    if head <= c.pcieCreditUpdateNs:
+        # Several completions can share a credit update. A busy trunk
+        # hides stalls during both the initial burst and the steady train.
+        blocked *= min(1, 1 / load) * min(1, edge / trunk)
+    elif mrd * c.pcieAckEvery < c.pcieAckDelayNs:
+        # The initial request burst gets cumulative ACKs before the
+        # timer fires, while completions return credits individually.
+        # Approximate the chance that both access queues are occupied
+        # by the product of their estimated utilizations.
+        utilization = min(1, burst * flows * load / capacity)
+        blocked *= utilization**2
+
     # An idle edge can absorb the additional work. Conversely, at most
     # two independent trunk directions can interfere with one edge. For
     # opposite pairs half the work is already on the same directed trunk.
@@ -344,7 +367,8 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
     path = (access, trunk_lanes, access) if n > 1 else (access, access)
     single = pcie_transfer(c, operation, size, link_lanes=path)
     read = operation == "read"
-    edge_head, edge_cost, edge_mrd = _mesh_port(c, size, read, access, 1)
+    access_port = _mesh_port(c, size, read, access, 1)
+    edge_head, edge_cost, edge_mrd = access_port
     fixed = len(path) * c.pcieLinkLatencyNs + (len(path) - 1) * c.pcieSwitchLatencyNs
 
     def rotation(bidirectional):
@@ -353,13 +377,14 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
             fill += fixed + 2 * edge_mrd
         drain = edge_cost - edge_head
         if n > 1:
-            head, cost, mrd = _mesh_port(
+            trunk_port = _mesh_port(
                 c, size, read, trunk_lanes, g, trunk=True, bidirectional=bidirectional
             )
+            head, cost, mrd = trunk_port
             fill += head + (mrd if read else 0)
             drain = max(drain, cost - head)
             if read:
-                drain += _read_contention(c, single, g, edge_cost, cost, bidirectional)
+                drain += _read_contention(c, single, g, access_port, trunk_port, bidirectional)
         return max(single.duration_ns, fill + drain)
 
     # In an even switch ring, only the opposite group sends back on the
