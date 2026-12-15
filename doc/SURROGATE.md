@@ -180,6 +180,15 @@ issue rate, service on each PCIe direction and network time. This limits
 gaps introduced by scheduling whole requests. The approximation is less
 reliable when only part of a transfer overlaps or a buffer turns over.
 
+For a partially occupied AllReduce staging pool, returning ACKs release
+bytes in time for successive uploads of the second phase. The model
+charges only the wait left after earlier uploads. A one-chunk pool
+prevents a second full upload from queuing. Reads beyond the outstanding
+PCIe window can still stall. For two hosts sharing a trunk, the model
+estimates how much of a refill can overlap the prior batch by comparing
+the first expected ACK with the end of the posted reads. This estimate
+is sensitive to how closely spaced the ranks' ACKs are in the packet run.
+
 For a standalone `pcie_transfer` write to a switched host, leave
 `ingress_ports=1` for an isolated writer. For concurrent writing
 endpoints, the optional count adjusts the ingress credit bound. The

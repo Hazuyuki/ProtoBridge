@@ -6,6 +6,7 @@ TLPs. The critical path follows the availability of bytes in two different
 pools. Source bytes return at CQ observation, destination bytes after H2D.
 """
 
+from bisect import bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from heapq import heappop, heappush
@@ -15,7 +16,7 @@ from .fabric import ceildiv, local_path, ns, remote_exchange
 # Limit the dependency graph. Larger workloads use the steady rates in rdma.py.
 MAX_REQUESTS = 8192
 MAX_REQUESTS_PER_RANK = 256
-_RELEASE, _SEND, _TRUNK, _SPINE, _RECEIVE, _WRITE, _ACK = range(7)
+_RELEASE, _SEND, _TRUNK, _SPINE, _RECEIVE, _WRITE, _ACK, _ACK_SPINE = range(8)
 
 
 def _controls(c, size):
@@ -94,6 +95,22 @@ class StagedExchange:
         self.fits = self.total <= c.rdmaStagingBufferBytes
         self.posted_ns, self.admission_ns = _posted_window(c, queue_ns)
         self.first_send = 0
+        self.bursts = {}
+        self.thresholds = []
+        self.elapsed = []
+        if c.collective == "allreduce" and self.fits and 2 * self.total > c.rdmaStagingBufferBytes:
+            # Both remote phases use the same WR sequence. The first
+            # may finish while ACKs are still returning from host memory.
+            # Precompute how much issue time the preceding requests in
+            # the second phase can hide for each byte threshold.
+            ports = g if self.shared else 1
+            width = ceildiv(g, self.spines) if self.spines else 1
+            used = elapsed = 0
+            for _, w in self.sequence[0]:
+                used += w.size
+                self.thresholds.append(used)
+                self.elapsed.append(elapsed)
+                elapsed += max(w.upload * ports, w.wire * width, w.source * ports)
         self.events = []
         self.control = {size: _controls(c, size) for size in {w.size for w in chunks}}
         self.index = [0] * c.ranks
@@ -212,13 +229,21 @@ class StagedExchange:
         issued = now
         self.sendq[src].popleft()
         # At the NIC a non-posted read waits behind ordered PCIe writes.
-        now = max(now, min(self.write[src], now + self.queue_ns))
+        now = max(now, self.write[src])
         if self.shared:
             if self.c.rdmaInitiator == "cpu" and not self.fits:
                 now += min(self.queue_ns, max(0, self.up[host] - now))
             self.up[host] = max(self.up[host], now) + w.requests
             now = self._down(now, host, w.source + self.control[w.size], w)
-        finish = now + w.source + (self.control[w.size] if self.write[src] > now else 0)
+        finish = now + w.source
+        if self.shared and not self.fits and not self.dense and self.c.numNodes > 2:
+            # Matching ordinals on several hosts converge on one target.
+            # Beyond the combined outstanding read windows, completions
+            # must take turns on the shared port. Delay the tail at the
+            # requester without reserving that port a second time.
+            ports = self.c.gpusPerNode
+            excess = max(0, w.size - ports * self.window)
+            finish += (ports - 1) * w.source * excess // w.size
         if self.shared:
             active = self.reads[src]
             tags = min(self.c.pcieTags, ceildiv(w.size, self.c.pcieMrrs))
@@ -243,6 +268,18 @@ class StagedExchange:
         if self.sendq[src]:
             self._arm_send(src, issued)
         step = _RECEIVE if self.c.interNodeTopology == "tor" else _TRUNK
+        if (
+            self.shared
+            and not self.fits
+            and (self.spines or self.c.interNodeTopology == "host")
+            and w.wire >= (self.spines or 1) * w.source
+        ):
+            # When the trunk is slower, MTUs from simultaneous PCIe
+            # reads merge into one burst. Reserve trunk bandwidth from
+            # the leading arrival instead of waiting for each entire DMA.
+            dst = self.sequence[src][k][0]
+            key = self._trunk_port(src, dst), issued, k
+            arrival = self.bursts.setdefault(key, arrival)
         heappush(self.events, (arrival, step, src, k))
 
     def _trunk_port(self, src, dst):
@@ -275,11 +312,11 @@ class StagedExchange:
         forward = step != _RECEIVE and not self.private
         for port, arrivals in groups.items():
             begin = now - arrivals[0][2].wire
-            interleaved = step == _RECEIVE and any(
+            interleaved = step != _TRUNK and any(
                 (src, k) in self.trunk_heads for src, k, _ in arrivals
             )
             if interleaved:
-                # Each host trunk multiplexes packets to several GPUs.
+                # Host trunks and spine links multiplex several GPUs.
                 # The receiver has already forwarded part of this burst
                 # by the time its tails arrive. Preserve the head times.
                 begin = min(self.trunk_heads.pop((src, k), now - w.wire) for src, k, w in arrivals)
@@ -287,21 +324,29 @@ class StagedExchange:
             end = start + sum(work.wire for _, _, work in arrivals)
             if interleaved:
                 end = max(end, now + sum(w.head for _, _, w in arrivals[1:]))
-            if step == _TRUNK and self.c.interNodeTopology == "host" and len(arrivals) > 1:
-                if len({self.sequence[src][k][0] for src, k, _ in arrivals}) > 1:
-                    head = start
-                    for src, k, w in arrivals:
-                        self.trunk_heads[src, k] = head
-                        head += w.head
             free[port] = end
-            # Sum the actual following WRs, including a possible short
-            # tail. Equal-rate leaf and spine links pipeline a full burst.
+            # A shared trunk stripes each burst across the destination
+            # GPUs. On equal-rate Clos links preserve this interleaving
+            # through the spine when a staging refill depends on the
+            # last MTU. A fully posted train can stream at link rate.
+            combined = self.spines and not self.fits and forward
+            split = (
+                step == _TRUNK
+                and self.c.interNodeTopology == "host"
+                and len({self.sequence[src][k][0] for src, k, _ in arrivals}) > 1
+            )
+            if split or (combined and (len(arrivals) > 1 or interleaved)):
+                head = start
+                for src, k, w in arrivals:
+                    self.trunk_heads[src, k] = head
+                    head += w.head
             remaining = 0
             for src, k, w in reversed(arrivals):
                 tail = end - remaining
                 if forward:
                     heappush(self.events, (tail, _SPINE if uplink else _RECEIVE, src, k))
-                    remaining += w.wire if uplink else w.head
+                    if not combined:
+                        remaining += w.wire if uplink else w.head
                 else:
                     # With all receives posted, DMA can stream during the
                     # burst. With a finite pool, its releases follow the
@@ -366,12 +411,28 @@ class StagedExchange:
         occupied.append((start + w.h2d, w.size))
         self.ready = max(self.ready, start + w.h2d)
 
+    def _release(self, now, src, w):
+        self.available[src] += w.size
+        self._launch(now, src)
+        if self.index[src] != len(self.sequence[src]):
+            return
+        after = self.available[src]
+        before = after - w.size
+        if self.thresholds:
+            # Of the uploads newly enabled by this ACK, the first
+            # has the least preceding traffic to hide the wait.
+            i = bisect_right(self.thresholds, before)
+            if i < len(self.thresholds) and self.thresholds[i] <= after:
+                self.reuse = max(self.reuse, now - self.elapsed[i])
+        elif before < self.sequence[src][0][1].size <= after:
+            self.reuse = max(self.reuse, now)
+
     def _queue_drain(self):
         """Approximate queue drain missed by scheduling whole WRs.
 
         The PCIe requester can leave a queue of posted writes in front
-        of a read when a staging pool turns over. Count one such queue
-        per turnover, bounded by one chunk from each submitting port.
+        of a read when a staging pool turns over. At most one queue per
+        turnover is exposed, bounded by one chunk per submitting port.
         CPU doorbells can arrive while other GPU copies are still being
         issued. On the shared link, reads beyond the first tag window
         must also wait for those copies. These waits overlap.
@@ -380,7 +441,17 @@ class StagedExchange:
         w = self.sequence[0][0][1]
         ports = c.gpusPerNode if self.shared else 1
         turns = (self.total - 1) // c.rdmaStagingBufferBytes
-        drain = turns * min(self.queue_ns, w.upload)
+        drain = turns * min(w.upload, self.queue_ns)
+        if self.shared:
+            slots = c.rdmaStagingBufferBytes // w.size
+            if slots == 1:
+                # No subsequent full upload can queue behind the first.
+                # Only reads beyond the initial window need a refill.
+                spill_bytes = max(0, w.size - self.window)
+                return turns * spill_bytes * w.source // w.size
+            # The first upload starts on an empty pool. Only the
+            # remaining slots in a batch contribute queued writes.
+            drain = drain * (slots - 1) // slots
         if self.shared and c.rdmaInitiator == "cpu" and w.size > self.window:
             peers = len({peer for peer, _ in self.sequence[0]})
             concurrent = min(peers, c.rdmaStagingBufferBytes // w.size)
@@ -425,6 +496,44 @@ class StagedExchange:
         overlap += 2 * self.admission_ns
         exposed = max(0, upstream + downstream - overlap - ready)
         return min(exposed, remaining + min(remaining, sink))
+
+    def _aligned_target(self):
+        """Completion of the last target on a shared PCIe switch.
+
+        With matching rails, each source visits the last target at the
+        same peer offset. Every NIC on that target receives a train from
+        every other host. Interleaved writes keep the H2D engines waiting
+        for the tail of a complete work request, even if a whole-request
+        schedule was able to retire some of them earlier.
+        """
+        peers = self.c.numNodes - 1
+        g = self.c.gpusPerNode
+        if (
+            self.dense
+            or not self.fits
+            or not self.shared
+            or g < 2
+            or len(self.sequence[0]) != peers
+        ):
+            return 0
+        w = self.sequence[0][0][1]
+        total = g * peers
+        launch = total * w.upload + w.d2h - w.upload + w.submit
+        # The first NIC can issue to this peer while the other
+        # completion streams for the preceding peer are finishing.
+        c = self.c
+        cap = min(
+            c.pcieCompletionHeaderCredits * c.pcieMps, c.pcieCompletionDataCredits * 16, self.window
+        )
+        lead = (g - 1) * min(w.source, cap * w.source // w.size)
+        earlier = g * (peers - 1) * w.source
+        first = max(launch, (self.first_send or launch) + earlier - lead)
+        control = self.control[w.size]
+        # Up to one posted window remains in flight as the first
+        # completed WR starts an H2D read in the opposite direction.
+        writes = max(0, total * (w.sink + control) - self.posted_ns)
+        copies = total * (w.download + control) + w.h2d - w.download
+        return first + w.fill + writes + copies
 
     def _gpu_burst(self):
         """Estimate a dense GPU-initiated exchange with all uploads posted.
@@ -479,12 +588,16 @@ class StagedExchange:
         first = work[0][1]
         pool = self.c.rdmaStagingBufferBytes
         available = pool
+        reads = 0
+        slots = 0
         batch = 0
         for _, w in work:
             if w.size > available:
                 break
             available -= w.size
             batch += w.upload
+            slots += 1
+            reads += w.source + self.control[w.size]
         # GPU doorbells follow the queued uploads. A CPU can submit
         # after the first copy and subsequently overlap the refill with
         # the remaining ranks (mean position in the service order).
@@ -497,10 +610,24 @@ class StagedExchange:
         # Limit exposed refill to an upload batch and the first WR on
         # the trunk. Later responses can overlap the next upload.
         turns = (self.total - 1) // pool
-        return launch + fill + wire + turns * min(g * batch + first.wire, refill + fill)
+        stall = min(g * batch + first.wire, refill + fill)
+        if slots == 1:
+            # With a single outstanding request the early finishers
+            # can overlap the rest of the ranks' uploads.
+            stall = max(0, stall - (g - 1) * first.upload // 2)
+
+        # The remote NIC can issue an ACK after the first wire sweep,
+        # pipeline fill and host write (mean position). Compare that
+        # time with the end of the reads on the reverse path. Late reads
+        # can overlap the next refill. Estimate the exposed fraction
+        # over one upload and read sweep.
+        response = g * first.wire + first.fill + (g + 1) * first.sink // 2
+        sweep = max(1, g * (first.upload + first.source))
+        exposed = max(0, min(sweep, response - g * reads))
+        return launch + fill + wire + turns * stall * exposed // sweep
 
     def run(self):
-        """Return data-ready time, CQ tail and wait for the next phase's first WR."""
+        """Return data-ready time, CQ tail and wait for reuse by the next phase."""
         g = self.c.gpusPerNode
         for src in range(self.c.ranks):
             self._launch(0, src)
@@ -508,14 +635,7 @@ class StagedExchange:
             now, step, src, k = heappop(self.events)
             dst, w = self.sequence[src][k]
             if step == _RELEASE:
-                self.available[src] += w.size
-                self._launch(now, src)
-                first = self.sequence[src][0][1].size
-                if (
-                    self.index[src] == len(self.sequence[src])
-                    and self.available[src] - w.size < first <= self.available[src]
-                ):
-                    self.reuse = max(self.reuse, now)
+                self._release(now, src, w)
             elif step == _SEND:
                 self._send(now, src, k, w)
             elif step in (_TRUNK, _SPINE, _RECEIVE):
@@ -523,21 +643,31 @@ class StagedExchange:
             elif step == _WRITE:
                 self._receive(now, src, k, dst, w)
             else:
-                # An ACK queues behind data in the reverse direction. A
-                # shared root can reserve DMA bandwidth ahead of NIC issue.
-                tx = min(self.tx[dst], now + w.wire) if self.shared else self.tx[dst]
-                link = self.trunk.get(self._trunk_port(dst, src), 0)
-                if self.spines:
-                    link = max(link, self.spine[src // g, src % g % self.spines])
-                ack = max(now, tx, link, self.rx[src]) + w.ack
+                if step == _ACK_SPINE:
+                    # The ACK can encounter more traffic on the second
+                    # link while queued on the first, including data
+                    # that had not reached the spine when it was sent.
+                    port = src // g, src % g % self.spines
+                    now = max(now, self.spine[port])
+                else:
+                    # A shared root can reserve DMA bandwidth ahead of NIC issue.
+                    tx = min(self.tx[dst], now + w.wire) if self.shared else self.tx[dst]
+                    link = self.trunk.get(self._trunk_port(dst, src), 0)
+                    now = max(now, tx, link)
+                    if self.spines:
+                        heappush(self.events, (now, _ACK_SPINE, src, k))
+                        continue
+                ack = max(now, self.rx[src]) + w.ack
                 if src % g != dst % g:
                     ack += self.proxy_delay
                 heappush(self.events, (ack, _RELEASE, src, k))
                 self.quiet = max(self.quiet, ack)
         drain = self._queue_drain()
-        drain += self._incast_drain(self.ready + drain)
+        incast = self._incast_drain(self.ready + drain)
         trunk = self._trunk_train()
-        ready = max(self.ready + drain, trunk)
+        burst = max(self.ready + drain, self._aligned_target())
+        ready = max(burst + incast, trunk)
+        drain += incast
         quiet = self.quiet + drain
         if trunk:
             quiet = max(quiet, trunk + self.sequence[0][-1][1].ack)

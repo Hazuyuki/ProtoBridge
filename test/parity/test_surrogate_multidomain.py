@@ -928,3 +928,80 @@ def test_ring_relay_lane_and_spray_cursor(op, ranks, lanes, bulk, rate, latency,
     elif op != "alltoall":
         flags["algorithm"] = "fullmesh"
     compare(flags, 0.02)
+
+
+@pytest.mark.parametrize(
+    "layout,pool",
+    [
+        # AllReduce can launch the next remote phase with only some of
+        # its staging slots free. The other slots wait for CQ entries.
+        *[
+            (
+                dict(
+                    numNodes=4,
+                    interNodeTopology="tor",
+                    interNodeLatency=15000,
+                    interNodeBandwidth=400,
+                    collective="allreduce",
+                    dataSize=409840,
+                    pcieTopology="root",
+                    rdmaInitiator="cpu",
+                ),
+                kib,
+            )
+            for kib in (128, 256)
+        ],
+        # The same spine serializes interleaved requests on both links.
+        *[
+            (
+                dict(
+                    numNodes=4,
+                    gpusPerNode=8,
+                    interNodeTopology="leafspine",
+                    interNodeSpines=1,
+                    interNodeBandwidth=100,
+                    pcieTopology="root",
+                    dataSize=2509024,
+                ),
+                kib,
+            )
+            for kib in (128, 512)
+        ],
+        # Two and four outstanding requests on a single shared trunk.
+        *[(dict(interNodeBandwidth=200, dataSize=8 * 1541512), kib) for kib in (128, 256)],
+        # A one-chunk pool limits the backlog of PCIe writes.
+        (
+            dict(
+                gpusPerNode=8,
+                interNodeTopology="tor",
+                interNodeLatency=250,
+                interNodeBandwidth=400,
+                pcieGeneration=3,
+                pcieLanes=8,
+                pcieMps=128,
+                pcieMrrs=1024,
+                rdmaStagingChunkBytes=8192,
+                dataSize=1313168,
+            ),
+            8,
+        ),
+    ],
+)
+def test_staging_pool_and_shared_uplinks(layout, pool):
+    flags = dict(
+        HIER,
+        collective="reducescatter",
+        rdmaDataPath="staged",
+        rdmaInitiator="gpu",
+        rdmaSubmission="detailed",
+        pcieModel="tlp",
+        pcieTopology="switch",
+        pcieGeneration=5,
+        rdmaStagingBufferBytes=pool << 10,
+        startupDelay=1,
+        startupLL=1,
+        startupLL128=1,
+        startupSIMPLE=1,
+        interNodeStartup=1,
+    )
+    compare({**flags, **layout}, limit=0.10)
