@@ -14,77 +14,29 @@ from itertools import count
 from .fabric import ceildiv, local_path, ns, wire_bytes
 
 
-class RingPorts:
-    """Local transmit availability for a multi-host ring.
-
-    A bulk send leaves some lanes free a serialization interval earlier
-    when the last stripe is partial. Record the spray cursor across sends,
-    including any change in the device set at a host boundary.
-    """
-
-    def __init__(self, path, ranks, passes, local, proxy):
-        self.width = min(path.lanes, path.credits) if path.credits else path.lanes
-        self.proxy_width = self.width if path.hops == 1 else 1
-        self.offset = [0] * ranks
-        # With direct links the two directions have different transmit
-        # devices. A switched host reuses the same uplink in both phases.
-        self.count = passes if path.hops == 1 else 1
-        # Keep one time per port for balanced stripes. Only split out
-        # individual lanes for a short last stripe or a proxy on device 0.
-        uneven = local.pieces % self.width != 0
-        if proxy:
-            uneven |= self.proxy_width == 1 or proxy.pieces % self.width != 0
-        self.split = 1 < self.width <= 256 and uneven
-        if self.split:
-            self.free = [[[0] * self.width for _ in range(ranks)] for _ in range(self.count)]
-        else:
-            self.free = [[0] * ranks for _ in range(self.count)]
-
-    def issue(self, now, src, phase, train, *, forwarded=False):
-        """Return the effective start, i.e. last departure minus idle service."""
-        ports = self.free[phase % self.count]
-        if not self.split:
-            begin = max(now, ports[src])
-            ports[src] = begin + train.service
-            return begin
-        lanes = self.proxy_width if forwarded else self.width
-        full, tail = divmod(train.pieces, lanes)
-        free = ports[src]
-        end = 0
-        for i in range(min(lanes, train.pieces)):
-            device = (self.offset[src] + i) % lanes
-            service = min(train.service, train.head * (full + (i < tail)))
-            free[device] = max(now, free[device]) + service
-            end = max(end, free[device])
-        self.offset[src] = (self.offset[src] + train.pieces) % lanes
-        return end - train.service
-
-
-def _runs(ports, start, width):
-    """Group adjacent lanes with identical availability, wrapping at the end."""
-    size = len(ports)
-    first = start
-    for i in range(1, width + 1):
-        last = (start + i) % size
-        if i == width or ports[first] != ports[last]:
-            yield first, (last - first) % size or size
-            first = last
-
-
 def _book(ports, first, width, now, service, tick=0):
-    """Reserve a group of adjacent lanes sharing the same start time."""
-    if width == len(ports) and ports.count(ports[0]) == width:
-        begin = max(ports[0], tick) if ports[0] > now else now
-        end = begin + service
+    """Reserve adjacent lanes with the same effective start time."""
+    n = len(ports)
+    if width == n and max(ports) <= now:
+        end = now + service
         ports[:] = [end] * width
-        yield begin, end, width
+        yield now, end, width
         return
-    for start, n in _runs(ports, first, width):
-        begin = max(ports[start], tick) if ports[start] > now else now
-        end = begin + service
-        for lane in range(start, start + n):
-            ports[lane % len(ports)] = end
-        yield begin, end, n
+    group = 0
+    prev = None
+    for k in range(width):
+        index = (first + k) % n
+        ready = ports[index]
+        begin = now if ready <= now else max(ready, tick)
+        if begin != prev:
+            if group:
+                yield prev, prev + service, group
+            group = 0
+            prev = begin
+        group += 1
+        ports[index] = begin + service
+    if group:
+        yield prev, prev + service, group
 
 
 @dataclass(frozen=True)
@@ -100,7 +52,7 @@ class _Stripe:
         return ceildiv(self.pieces, path.lanes)
 
 
-def _stripe(path, wire, payload):
+def stripe_for(path, wire, payload):
     """Match FabricEndpoint::SendBulkWireTransferSizeImpl including padding."""
     if not payload:
         return _Stripe(0, 0, (), ())
@@ -143,7 +95,7 @@ def parallel_ring(c, path, wire, train, channels, steps, compute):
         or (train.pieces % path.lanes == 0 and not interval)
     ):
         return estimate
-    stripe = _stripe(path, wire, wire)
+    stripe = stripe_for(path, wire, wire)
     sampled = min(steps, 1024 // (channels * stripe.waves(path)))
     if sampled < 2:
         return estimate
@@ -181,8 +133,8 @@ def grouped_exchange(c, small_protocol, large_protocol):
     if peers == 1 or not 1 <= path.lanes <= 256 or path.coding or train.stalls or other.stalls:
         return estimate
 
-    high = _stripe(path, wire, large)
-    low = _stripe(path, small_wire, size) if extra else high
+    high = stripe_for(path, wire, large)
+    low = stripe_for(path, small_wire, size) if extra else high
     work = peers * max(high.waves(path), low.waves(path))
     if high != low:
         # A synchronized full wave on every link, with identical ingress
@@ -212,6 +164,61 @@ def grouped_exchange(c, small_protocol, large_protocol):
     return _permutations(path, c.switchArbInterval, peers, high)[0]
 
 
+class LaneSwitch:
+    """Reserve simultaneous lanes as a group on a local switch.
+
+    Source DATA and returning CREDITs have separate round-robin cursors.
+    At the destination, both use the same output cursor. Multi-host
+    endpoints rotate the credit index over their whole device table
+    before mapping it to the permitted local lanes.
+    """
+
+    def __init__(self, path, ranks, interval, extra_devices=0):
+        self.path = path
+        self.interval = interval
+        self.devices = path.lanes + extra_devices
+        self.tx = [[0] * path.lanes for _ in range(ranks)]
+        self.rx = [[0] * path.lanes for _ in range(ranks)]
+        self.cursor = [0] * ranks
+        self.credit = [0] * ranks
+        self.receive = [0] * ranks
+        self.tick = 0
+        self.queued = []
+        self.ack = ns(41, path.gbps), ns(39, path.gbps, switch=True)
+
+    def ingress(self, now, src, width, service, *, credit=False, proxy=False):
+        """Yield issue time, switch arrival and group width."""
+        lanes = self.path.lanes
+        index = self.credit if credit else self.cursor
+        period = self.devices if credit else lanes
+        while width:
+            # A gateway route names device zero. For a credit, split
+            # the group where the endpoint's device index wraps.
+            n = 1 if proxy else min(width, lanes, period - index[src])
+            first = 0 if proxy else index[src] % lanes
+            for start, end, group in _book(self.tx[src], first, n, now, service):
+                yield start, end + self.path.latency, group
+            if not proxy:
+                index[src] = (index[src] + n) % period
+            width -= n
+
+    def egress(self, now, dst, width, service):
+        """Yield each reservation's grant, receiver arrival and width."""
+        if self.interval and now >= self.tick:
+            # The switch wakes on its earliest queued grant. Waiting
+            # until the last busy port clears can add a full wave.
+            while self.queued and self.queued[0] < now:
+                heappop(self.queued)
+            self.tick = self.queued[0] if self.queued else now + self.interval
+        first = self.receive[dst]
+        flight = self.path.switch + self.path.latency
+        for start, end, group in _book(self.rx[dst], first, width, now, service, self.tick):
+            if self.interval and start > now:
+                heappush(self.queued, start)
+            yield start, end + flight, group
+        self.receive[dst] = (first + width) % self.path.lanes
+
+
 def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=None, extra=0):
     """Bounded lane reservations for symmetric rings and rotating exchanges.
 
@@ -220,31 +227,18 @@ def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=Non
     lanes with equal availability is one reservation, including its return.
     """
     ranks = channels + 1 if low is not None else 1
+    switch = LaneSwitch(path, ranks, interval)
     lanes = path.lanes
-    tx = [[0] * lanes for _ in range(ranks)]
-    rx = [[0] * lanes for _ in range(ranks)]
-    cursor = [0] * ranks
-    credit = [0] * ranks
-    receive = [0] * ranks
-    tick = 0
-    queued = []
+    cursor = switch.cursor
     events = []
     order = count()
     left = {}
     times = [0] * steps
-    ack = ns(41, path.gbps), ns(39, path.gbps, switch=True)
 
     def send(now, src, dst, width, service, key):
-        pos = credit if key is None else cursor
         ingress, forward = service
-        while width:
-            n = min(width, lanes)
-            for start, end, group in _book(tx[src], pos[src], n, now, ingress):
-                heappush(
-                    events, (end + path.latency, start, next(order), src, dst, group, forward, key)
-                )
-            pos[src] = (pos[src] + n) % lanes
-            width -= n
+        for start, arrival, group in switch.ingress(now, src, width, ingress, credit=key is None):
+            heappush(events, (arrival, start, next(order), src, dst, group, forward, key))
 
     def issue(now, step, src, dst, stripe):
         if not stripe.pieces:
@@ -273,31 +267,21 @@ def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=Non
     # A credit cannot move the spray cursor before the first
     # receiver finishes the round trip. Avoid scheduling the reverse
     # path when the whole burst is already at the switch by then.
-    latest = max(max(p) for p in tx)
+    latest = max(max(p) for p in switch.tx)
     need_credits = steps > 1 or latest >= path.fixed
     while events:
         now, _, _, src, dst, width, service, key = heappop(events)
         if not width:
             issue(now, key, src, dst, high)
         elif service is not None:
-            if interval and now >= tick:
-                # The switch wakes on its earliest queued grant. Waiting
-                # until the last busy port clears can add a full wave.
-                while queued and queued[0] < now:
-                    heappop(queued)
-                tick = queued[0] if queued else now + interval
-            for start, end, group in _book(rx[dst], receive[dst], width, now, service, tick):
-                if interval and start > now:
-                    heappush(queued, start)
+            for start, arrival, group in switch.egress(now, dst, width, service):
                 if key is not None:
-                    arrival = end + path.switch + path.latency
                     if need_credits:
                         heappush(events, (arrival, start, next(order), src, dst, group, None, key))
                     else:
                         times[0] = max(times[0], arrival)
-            receive[dst] = (receive[dst] + width) % lanes
         else:
-            send(now, dst, src, width, ack, None)
+            send(now, dst, src, width, switch.ack, None)
             left[key] -= width
             if not left[key]:
                 del left[key]

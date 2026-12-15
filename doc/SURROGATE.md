@@ -103,6 +103,22 @@ rank and extends the observed cadence. A multi-host ring reserves local
 lanes and actual uplinks. Opposite directions can use different uplinks
 at the transition from ReduceScatter to AllGather.
 
+For multi-host `ncclring`, each channel enters the next node at a
+different local GPU. On a switched host, the model resolves competing
+local stripes and proxy ingress at one representative node. Data and
+returning credits have separate transmit cursors and share the output
+lanes. Each receiver accumulates effective bytes per channel, so an early
+fragment of the next step can advance the current one. On a shared uplink
+the last fragment waits for interleaved senders.
+
+This calculation budgets 2048 stripes across all channels. For longer
+rings it compares matching positions in successive rotations, leaving the
+final drain out of the estimated period. Single-channel transfers, cases
+that cannot fit two sample rotations, detailed RDMA, FEC, credit-limited
+paths and links whose remote service hides local contention use whole
+transfer reservations. The multi-host estimate assumes equal-sized
+shards, so individual arrival orders can differ for byte remainders.
+
 On a physical ring, an endpoint can inject on several lanes, while a relay
 uses one device per direction. A full exchange tracks the spray position
 across destinations and phases. Each hop removes one destination from the

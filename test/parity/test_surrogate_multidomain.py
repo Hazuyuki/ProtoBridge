@@ -1058,3 +1058,65 @@ def test_partial_group_changes_host_trunk_arrival_order(remainder):
         interNodeStartup=1,
     )
     compare(flags, limit=0.01)
+
+
+@pytest.mark.parametrize(
+    "topology,nodes,gpus,links,rate,remote,latency,delay,bulk,size",
+    [
+        # Proxy traffic shares device zero with local stripes. The
+        # second row has several fragments in each proxy transfer.
+        ("rail", 2, 4, 24, 225, 200, 3500, 100, 8388608, 34041776),
+        ("fullmesh", 8, 2, 24, 800, 800, 950, 200, 1048576, 39096581),
+        ("fullmesh", 4, 2, 18, 160, 200, 950, 200, 1048576, 816888),
+        # The trunk interleaves fragments of simultaneous senders.
+        ("host", 2, 2, 4, 225, 800, 3500, 100, 32768, 3350280),
+        ("tor", 8, 4, 2, 100, 800, 10000, 200, 131072, 18916722),
+        # The 46-step run exceeds the stripe budget. Its final drain
+        # is longer than a typical step.
+        ("leafspine", 3, 8, 8, 160, 800, 950, 100, 1048576, 41502720),
+    ],
+)
+def test_rotated_channels_share_local_switch(
+    topology, nodes, gpus, links, rate, remote, latency, delay, bulk, size
+):
+    flags = dict(
+        algorithm="ncclring",
+        numNodes=nodes,
+        gpusPerNode=gpus,
+        ringChannels=gpus,
+        intraNodeTopology="switched",
+        interNodeTopology=topology,
+        linksPerGpu=links,
+        bandwidth=rate,
+        latency=510 if topology == "tor" else 135,
+        interNodeSpines=4 if topology == "leafspine" else 0,
+        interNodeBandwidth=remote,
+        interNodeLatency=latency,
+        switchCutThroughDelay=delay,
+        bulkChunkSize=bulk,
+        dataSize=size,
+        startupDelay=1,
+        interNodeStartup=1,
+    )
+    compare(flags, limit=0.01)
+
+
+def test_ring_reversal_shares_proxy_device():
+    flags = dict(
+        algorithm="ring",
+        numNodes=2,
+        gpusPerNode=2,
+        intraNodeTopology="switched",
+        interNodeTopology="fullmesh",
+        linksPerGpu=18,
+        bandwidth=800,
+        latency=360,
+        interNodeBandwidth=800,
+        interNodeLatency=10000,
+        switchCutThroughDelay=200,
+        bulkChunkSize=131072,
+        dataSize=56919841,
+        startupDelay=1,
+        interNodeStartup=1,
+    )
+    compare(flags, limit=0.01)

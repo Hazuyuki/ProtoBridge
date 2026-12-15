@@ -5,7 +5,7 @@ from dataclasses import replace
 from heapq import heappop, heappush
 
 from .config import Scenario, parse_flags
-from .duplex import RingPorts, grouped_exchange, parallel_ring
+from .duplex import grouped_exchange, parallel_ring
 from .fabric import (
     Train,
     ceildiv,
@@ -16,6 +16,7 @@ from .fabric import (
     remote_path,
     wire_bytes,
 )
+from .multiring import mixed_ring
 from .pcie import pcie_exchange
 from .pipelines import pipeline
 from .profile import read_profile
@@ -76,65 +77,6 @@ def _compute(c, prefix, size, protocol):
     return rate * size + c.by_protocol(prefix + "ComputeBase", protocol, fixed)
 
 
-def _mixed_ring(c, local, remote, passes, overhead, channels=1, reverse=True):
-    """Track a single host's distinct shard positions on a homogeneous ring.
-
-    Adjacent nodes have identical schedules. A shard can start its return
-    journey before every other shard has completed ReduceScatter. Preserve
-    that issue order when serializing the NIC in each direction.
-    """
-    g = c.gpusPerNode
-    length = c.ranks - 1
-    frontier = [(0, rank, channel, 0) for rank in range(g) for channel in range(channels)]
-    nic = [[0] * g for _ in range(passes)]
-    # ReduceScatter and the reversed AllGather can be active at once.
-    # A host switch has one uplink per peer host. The two neighbours
-    # coincide on a two-host ring. Clos uses destination ordinal modulo
-    # spine count, so opposite directions can also use the same uplink.
-    trunks = []
-    if c.interNodeTopology == "leafspine":
-        trunks = [0] * min(g, c.interNodeSpines or g)
-    elif c.interNodeTopology == "host":
-        trunks = [0] * min(passes, c.numNodes - 1)
-    path = local_path(c)
-    proxy = None
-    if c.interNodeTopology in ("rail", "fullmesh") and g > 1 and channels > 1:
-        route = replace(path, lanes=1) if path.hops > 1 else path
-        proxy = route.train(
-            wire_bytes(c, max(1, c.dataSize // (c.ranks * channels)), c.interNodeFabricType)
-        )
-    ports = RingPorts(path, g, passes, local, proxy)
-    finish = 0
-    while frontier:
-        now, src, channel, step = heappop(frontier)
-        phase = step // length if reverse else 0
-        direction = 1 if phase == 0 else -1
-        dst = (src + direction) % g
-        crosses = dst == channel if not phase else src == channel
-        train = remote if crosses else local
-        if crosses:
-            begin = max(now, nic[phase][src])
-            if proxy:
-                begin = max(begin, ports.issue(now, src, phase, proxy, forwarded=True))
-            elif remote.pieces > 1:
-                # A fragmented send over one NIC rotates the global
-                # FabricEndpoint spray cursor modulo one.
-                ports.offset[src] = 0
-            nic[phase][src] = begin + train.service
-        else:
-            begin = ports.issue(now, src, phase, local)
-        if crosses and trunks:
-            index = (dst if c.interNodeTopology == "leafspine" else phase) % len(trunks)
-            begin = max(begin, trunks[index])
-            trunks[index] = begin + train.service
-        end = begin + train.duration
-        if step + 1 == passes * length:
-            finish = max(end, finish)
-        else:
-            heappush(frontier, (end + overhead, dst, channel, step + 1))
-    return finish
-
-
 def _remote_train(c, size, same_index=False):
     if not c.detailed:
         if not same_index and c.gpusPerNode > 1 and c.interNodeTopology in ("rail", "fullmesh"):
@@ -162,7 +104,7 @@ def _parallel_ring(c):
         duration = parallel_ring(c, path, wire, local, count, steps, compute)
     else:
         remote, ack = _remote_train(c, size)
-        duration = _mixed_ring(c, local, remote, 2, compute, count, reverse=False)
+        duration = mixed_ring(c, local, remote, 2, compute, count, reverse=False)
     yield Stage(
         "parallel rings",
         "scaleup" if c.numNodes == 1 else "hierarchical",
@@ -202,7 +144,7 @@ def _ring(c, protocol):
         # on average. Track the readiness of each local position.
         if c.gpusPerNode > 1:
             chain = count * remote + (steps - count) * local + (steps - 1) * compute
-            busy = _mixed_ring(c, local_train, train, passes, compute)
+            busy = mixed_ring(c, local_train, train, passes, compute)
             queued = max(0, busy - chain)
     yield Stage("ring launch", "startup", start, c.protocol(c.dataSize), start)
     if count < steps:
