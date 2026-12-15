@@ -740,6 +740,25 @@ def test_credit_updates_during_slow_access_completion():
 
 @pytest.mark.parametrize("op", validation.COLLECTIVES)
 @pytest.mark.parametrize("transfer", ["write", "read"])
+@pytest.mark.parametrize("topology", ["fullmesh", "switched"])
+def test_pcie_collective_single_run(op, transfer, topology):
+    candidates = list((ROOT / "build/src/gpu-cluster/examples").glob("*-pcie-collective*"))
+    if not candidates:
+        pytest.skip("Build the pcie-collective example first")
+    cases = validation.integrated_cases(validation.fixed_cases([65536], pcie=True))
+    flags = next(f for _, f in cases if f["collective"] == op and f["pcieHierarchy"] == transfer)
+    flags["intraNodeTopology"] = topology
+    row = validation.run_case((validation.INTEGRATED, flags), candidates[0], None, 60)
+    assert row["status"] == "complete", row
+    n, g = flags["numNodes"], flags["gpusPerNode"]
+    passes = 2 if op == "allreduce" else 1
+    assert int(row["endpointTxPackets"]) == n * g * (g - 1) * passes
+    assert int(row["rounds"]) == (n - 1) * (g if op == "alltoall" else passes)
+    assert row["abs_error_pct"] < 5, row
+
+
+@pytest.mark.parametrize("op", validation.COLLECTIVES)
+@pytest.mark.parametrize("transfer", ["write", "read"])
 def test_pcie_hierarchy_against_barrier_separated_packet_runs(op, transfer):
     # The local phase and PCIe exchange have separate fabrics, with a
     # barrier in between. Sum their actual packet times independently.

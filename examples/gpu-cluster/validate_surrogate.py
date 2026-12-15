@@ -41,6 +41,7 @@ MCCL = dict(protocolModel="ns3::McclProtocolModel", fabricType="MetaXLink")
 CHAIN = "pcie-chain"
 MESH = "pcie-mesh"
 COMPOSED = "pcie-hierarchy"
+INTEGRATED = "pcie-collective"
 FIXED_SIZES = tuple(x << 10 for x in (1, 4, 16, 64, 256, 512)) + tuple(
     x << 20 for x in (1, 2, 4, 6, 7, 8, 9, 10, 12, 16, 32)
 )
@@ -427,6 +428,28 @@ def fixed_cases(sizes, *, pcie):
                 )
 
 
+def local_preset(launch):
+    """Settings built into the local injectors in pcie-collective.cc."""
+    return dict(
+        MCCL,
+        algorithm="hierarchical",
+        intraNodeAlgorithm="fullmesh",
+        startupLL=launch,
+        startupLL128=launch,
+        startupSIMPLE=launch,
+        forceProtocol=3,
+    )
+
+
+def integrated_cases(source):
+    """Run each composed configuration with all groups in one Simulator::Run."""
+    for domain, flags in source:
+        preset = local_preset(flags["startupDelay"])
+        if domain != COMPOSED or any(flags.get(k) != v for k, v in preset.items()):
+            raise ValueError("The integrated example requires the MCCL SIMPLE local preset")
+        yield INTEGRATED, {k: v for k, v in flags.items() if k not in preset}
+
+
 def pressure_cases(seed, samples):
     """Deliberately oversample narrow PCIe access links and wide trunks."""
     rng = random.Random(seed)
@@ -503,6 +526,15 @@ def packet_phases(flags):
 
 
 def predict(domain, flags):
+    if domain == INTEGRATED:
+        options = dict(flags, **local_preset(flags["startupDelay"]))
+        total, _ = predict(COMPOSED, options)
+        counts = defaultdict(int)
+        for tag, phase in packet_phases(options):
+            if tag == MESH:
+                for key, value in predict(tag, phase)[1].items():
+                    counts[key] += value
+        return total, dict(counts)
     if domain == COMPOSED:
         options = flags.copy()
         direction = options.pop("pcieHierarchy")
@@ -618,6 +650,12 @@ def run_case(case, sim, chain, timeout, mesh=None, *, predictor=predict):
             )
         ref = int(fields["completedNs" if domain in (MESH, CHAIN) else "simTimeNs"])
         _record_time(row, prediction, ref)
+        if domain == INTEGRATED:
+            row.update(local_ns=int(fields["localNs"]), pcie_ns=int(fields["pcieNs"]))
+            if min(row["local_ns"], row["pcie_ns"], int(fields["endpointTxPackets"])) <= 0:
+                raise ValueError("Expected positive local and PCIe durations and GPU traffic")
+            if row["local_ns"] + row["pcie_ns"] != ref:
+                raise ValueError("The GPU and PCIe phase durations must sum to simTimeNs")
         for key, expected in counts.items():
             if int(fields[key]) != expected:
                 raise ValueError(f"{key} mismatch. ns-3={fields[key]}, surrogate={expected}")
@@ -715,14 +753,22 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--suite",
-        choices=("standard", COMPOSED, "fixed", "fixed-pcie", "pcie-pressure"),
+        choices=(
+            "standard",
+            COMPOSED,
+            INTEGRATED,
+            "fixed",
+            "fixed-pcie",
+            "fixed-collective",
+            "pcie-pressure",
+        ),
         default="standard",
         help="Use fixed or randomized inputs. pcie-hierarchy and fixed-pcie sum packet phases",
     )
     parser.add_argument("--seed", type=int, help="Randomized suites only (default 734619)")
     parser.add_argument("--samples", type=int, help="Random samples per stratum (default 8)")
     parser.add_argument(
-        "--sizes", type=int, nargs="+", help="Input byte counts for fixed or fixed-pcie"
+        "--sizes", type=int, nargs="+", help="Input byte counts for the fixed sweeps"
     )
     parser.add_argument(
         "--jobs", type=int, default=1, help="Use one worker for wall-time measurements"
@@ -736,11 +782,12 @@ def main(argv=None):
     parser.add_argument(
         "--tail-limit", type=float, default=10, help="Maximum P95 APE in percent per domain"
     )
-    parser.add_argument("--sim", help="Path to gpu-cluster-sim")
+    parser.add_argument("--sim", help="Path to gpu-cluster-sim or the integrated pcie-collective")
     parser.add_argument("--chain", help="Path to custom-pcie-topology")
     parser.add_argument("--mesh", help="Path to pcie-exchange")
     opts = parser.parse_args(argv)
-    if opts.suite in ("fixed", "fixed-pcie"):
+    integrated = opts.suite in (INTEGRATED, "fixed-collective")
+    if opts.suite in ("fixed", "fixed-pcie", "fixed-collective"):
         if opts.samples is not None or opts.seed is not None:
             parser.error("Fixed sweeps use --sizes instead of --samples and --seed")
         opts.sizes = opts.sizes or FIXED_SIZES
@@ -748,12 +795,12 @@ def main(argv=None):
             parser.error(
                 "Use distinct positive multiples of 32 bytes for equal shards at all ranks"
             )
-        if opts.suite == "fixed-pcie" and max(opts.sizes) > 128 << 20:
+        if opts.suite != "fixed" and max(opts.sizes) > 128 << 20:
             parser.error("The two-group PCIe AllGather supports up to 128 MiB per rank")
         opts.samples = len(opts.sizes)
     else:
         if opts.sizes is not None:
-            parser.error("--sizes requires --suite fixed or --suite fixed-pcie")
+            parser.error("--sizes requires a fixed sweep")
         if opts.samples is None:
             opts.samples = 8
         if opts.seed is None:
@@ -762,11 +809,12 @@ def main(argv=None):
         parser.error("samples, jobs and timeout must be finite and positive")
     if not all(math.isfinite(k) and k >= 0 for k in (opts.mean_limit, opts.tail_limit)):
         parser.error("Error limits must be finite and nonnegative")
-    sim = (
-        None
-        if opts.suite == "pcie-pressure"
-        else executable(opts.sim, "build/scratch", "gpu-cluster-sim")
-    )
+    if integrated:
+        sim = executable(opts.sim, "build/src/gpu-cluster/examples", INTEGRATED)
+    elif opts.suite == "pcie-pressure":
+        sim = None
+    else:
+        sim = executable(opts.sim, "build/scratch", "gpu-cluster-sim")
     chain = (
         executable(opts.chain, "build/src/gpu-cluster/examples", "custom-pcie-topology")
         if opts.suite == "standard"
@@ -774,7 +822,7 @@ def main(argv=None):
     )
     mesh = (
         None
-        if opts.suite == "fixed"
+        if integrated or opts.suite == "fixed"
         else executable(opts.mesh, "build/src/gpu-cluster/examples", "pcie-exchange")
     )
     meta = dict(
@@ -795,10 +843,16 @@ def main(argv=None):
     opts.output_dir.mkdir(parents=True, exist_ok=True)
     if opts.sizes is not None:
         meta["sizes"] = opts.sizes
-        matrix = list(fixed_cases(opts.sizes, pcie=opts.suite == "fixed-pcie"))
+        cases_iter = fixed_cases(opts.sizes, pcie=opts.suite != "fixed")
     else:
-        factory = {"standard": cases, COMPOSED: composed_cases, "pcie-pressure": pressure_cases}
-        matrix = list(factory[opts.suite](opts.seed, opts.samples))
+        factory = {
+            "standard": cases,
+            COMPOSED: composed_cases,
+            INTEGRATED: composed_cases,
+            "pcie-pressure": pressure_cases,
+        }
+        cases_iter = factory[opts.suite](opts.seed, opts.samples)
+    matrix = list(integrated_cases(cases_iter) if integrated else cases_iter)
     rows = []
     groups = defaultdict(list)
     print(f"Running {len(matrix)} paired simulations with {opts.jobs} worker(s)", flush=True)

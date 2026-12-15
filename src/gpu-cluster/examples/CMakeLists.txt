@@ -53,3 +53,12 @@ build_lib_example(
   LIBRARIES_TO_LINK ${libgpu-cluster}
                   ${libcore}
 )
+
+build_lib_example(
+  NAME pcie-collective
+  SOURCE_FILES pcie-collective.cc
+  LIBRARIES_TO_LINK ${libgpu-cluster}
+                  ${libpoint-to-point}
+                  ${libnetwork}
+                  ${libcore}
+)

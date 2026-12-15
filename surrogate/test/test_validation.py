@@ -72,6 +72,39 @@ def test_fixed_sweeps_keep_inputs_constant_across_sizes(scripts, pcie, count):
             assert domain in ("scaleup", "scaleout", "hierarchical")
 
 
+def test_integrated_and_composed_inputs_match(scripts):
+    validate, _ = scripts
+    source = list(validate.composed_cases(45, 1))
+    for (_, full), (tag, flags) in zip(source, validate.integrated_cases(source), strict=True):
+        assert tag == validate.INTEGRATED
+        assert dict(flags, **validate.local_preset(flags["startupDelay"])) == full
+        p, counts = validate.predict(tag, flags)
+        assert p == validate.predict(validate.COMPOSED, full)[0]
+        assert counts["rounds"] >= 1 and counts["tlpHops"] > 0
+    source[0][1]["forceProtocol"] = 1
+    with pytest.raises(ValueError, match="MCCL SIMPLE"):
+        list(validate.integrated_cases(source))
+
+
+@pytest.mark.parametrize(
+    "local,pcie,tx,valid", [(4, 6, 1, True), (4, 5, 1, False), (4, 6, 0, False)]
+)
+def test_integrated_validation_requires_both_phases(monkeypatch, scripts, local, pcie, tx, valid):
+    validate, _ = scripts
+
+    def run(args, **kwargs):
+        output = (
+            f"status=complete\nsimTimeNs=10\nlocalNs={local}\npcieNs={pcie}\nendpointTxPackets={tx}"
+        )
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    row = validate.run_case(
+        (validate.INTEGRATED, {}), "sim", None, 1, predictor=lambda *args: (10, {})
+    )
+    assert (row["status"] == "complete") is valid
+
+
 def test_pressure_cases_use_aligned_reads_on_narrow_access_links(scripts):
     validate, _ = scripts
     cases = list(validate.pressure_cases(948622, 64))
@@ -92,6 +125,7 @@ def test_pressure_cases_use_aligned_reads_on_narrow_access_links(scripts):
         ["--suite", "fixed", "--sizes", "128", "128"],
         ["--suite", "fixed-pcie", "--sizes", "17"],
         ["--suite", "fixed-pcie", "--sizes", str(256 << 20)],
+        ["--suite", "fixed-collective", "--sizes", str(256 << 20)],
         ["--suite", "pcie-pressure", "--sizes", "1024"],
     ],
 )
