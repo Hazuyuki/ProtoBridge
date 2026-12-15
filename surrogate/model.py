@@ -280,6 +280,14 @@ def _ring_rounds(c, path, first):
         spacing = path.latency + first.head
         second = max(first.service, spacing) + path.latency + transit
         time += (n - 3) * (second - first.duration)
+        if first.pieces % path.lanes and not first.stalls:
+            # Offsets 2 .. n-2 relay on the first lane. A partial stripe
+            # can leave that lane free one fragment early. Count those
+            # rounds by subtracting the first direct send from the prefix.
+            rounds = ceildiv(first.pieces, path.lanes)
+            occupied = ceildiv((n - 2) * first.pieces, path.lanes) - rounds
+            early = (n - 3) * rounds - occupied
+            time -= early * min(first.head, max(0, first.service - spacing))
         time += (forwards - n + 3) * max(transit, spacing)
     return time
 
@@ -331,6 +339,8 @@ def _flat_exchange(c, algorithm, protocol):
         if compute:
             yield Stage("exposed local reduction", "compute", compute)
     if c.collective == "allreduce":
+        if c.numNodes == 1 and c.topology == "ring":
+            time = local_exchange(c, shard, protocol, n, phase=1)
         yield Stage("allgather", domain, time, protocol)
     if ack:
         yield Stage("RDMA quiet", "rdma", ack)
@@ -436,7 +446,7 @@ def _ring_fan(c, path, train):
     """Fan transfers enter on all lanes and forward on one device per hop."""
     n, it = c.ranks, c.p2pIterations
     hops = n // 2
-    first = train.duration + (it - 1) * train.service
+    first = train.flight + train.stalls + path.continuous(train, it)
     if hops <= 1:
         return first
     spacing = path.latency + train.head
@@ -457,10 +467,13 @@ def _ring_fan(c, path, train):
         delta = (dest - c.rootRank) % n
         side = int(delta > hops)
         distance = min(delta, n - delta)
-        start = path.latency + train.head + issued[side]
-        issued[side] += train.service * it
+        # Count fragments across iterations and peers. The next transfer
+        # can start on the first available lane of a partial stripe.
+        start = spacing + (issued[side] // path.lanes) * train.head
+        issued[side] += train.pieces * it
         if distance == 1:
-            result = max(result, first + issued[side] - train.service * it)
+            service = ceildiv(issued[side], path.lanes) * train.head
+            result = max(result, service + train.flight + train.stalls)
         else:
             free[side] = max(free[side], start) + burst
             result = max(result, free[side] + path.latency + (distance - 2) * spacing)

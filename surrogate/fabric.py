@@ -227,24 +227,64 @@ def _dense_proxy(c, size, burst, flat_protocol):
     return max(link, indirect + pending + preceding * burst.service + max(local_wait, rail_wait))
 
 
-def _ring_exchange(path, train, participants):
-    """All peers issue on a bidirectional physical ring.
+def _ring_origin(path, train, peers, hops, phase):
+    """Last local fragment on the relay lane, over all possible source ranks."""
+    lanes, pieces = path.lanes, train.pieces
+    if not pieces % lanes or train.stalls:
+        return path.continuous(train, hops)
 
-    The busiest direction carries h original sends and h*(h-1)/2
-    forwarded sends per rank. Relays put every fragment on one device.
-    Bound the finish by both the longest causal path and that port's load.
-    """
-    h = participants // 2
-    if h < 2:
+    # Endpoints spray in destination order, skipping self. The clockwise
+    # peers occupy a contiguous interval or wrap around the end, in which
+    # case the *other* direction occupies a contiguous interval. Count the
+    # fragments assigned to device zero. The cursor persists across phases.
+    period = lanes // math.gcd(lanes, pieces)
+
+    def prefix(k):
+        return ceildiv((phase * peers + k) * pieces, lanes)
+
+    def counts(length):
+        for start in range(min(period, peers - length + 1)):
+            yield prefix(start + length) - prefix(start)
+
+    straight = max(counts(hops))
+    wrapped = prefix(peers) - prefix(0) - min(counts(peers - hops))
+    return max(straight, wrapped) * train.head
+
+
+def _ring_exchange(path, train, participants, *, phase=0, local=False):
+    """Estimate a full exchange in destination order on a physical ring."""
+    hops = participants // 2
+    if hops < 2:
         return train.duration
-    origin = path.continuous(train, h)
+    # The endpoint can inject on every lane, but forwarded fragments
+    # all use device zero. The first relay needs that lane to be free
+    # and the first fragment for the second destination to have arrived.
+    origin = _ring_origin(path, train, participants - 1, hops, phase)
+    spacing = train.head + path.fixed
+    first = max(origin, spacing + (train.pieces // path.lanes) * train.head)
     relay = train.head * train.pieces
-    chain = (h - 1) * relay + h * path.fixed
-    port = h * (h - 1) // 2 * relay + path.fixed * (2 if path.lanes == 1 else 1)
-    return origin + train.stalls + max(chain, port)
+    forwarded = hops * (hops - 1) // 2 * relay
+
+    # One destination drops out on each hop. When only k transfers
+    # remain, the next wave arrives after spacing but this port stays
+    # busy for k * relay. Sum the exposed gaps over the last short waves.
+    dry = min(hops - 2, spacing // relay) if relay else hops - 2
+    gaps = dry * spacing - dry * (dry + 1) // 2 * relay
+
+    # Reverse CREDIT packets use the same device. Approximate their
+    # exposed service by the returning paths up to the last busy relay.
+    # The final destination's credits follow completion of the data.
+    busy = hops - 1 - dry if local else 0
+    credit = train.pieces * ns(41, path.gbps)
+    credits = busy * (busy + 1) // 2 * credit
+    if busy:
+        # The first one-hop reply can start as soon as data arrives
+        # and device zero is idle, before the first relay is ready.
+        credits -= min(credit, first - max(origin, spacing))
+    return first + forwarded + gaps + path.fixed + credits + train.stalls
 
 
-def local_exchange(c, size, protocol, participants):
+def local_exchange(c, size, protocol, participants, *, phase=0):
     """All ranks submit transfers in destination order.
 
     On a shared switch the final receiver sees a synchronized burst
@@ -255,7 +295,7 @@ def local_exchange(c, size, protocol, participants):
     path = local_path(c)
     train = path.train(wire_bytes(c, size, protocol))
     if c.local_topology == "ring":
-        return _ring_exchange(path, train, participants)
+        return _ring_exchange(path, train, participants, phase=phase, local=True)
     if path.hops == 1:
         return train.duration
     sent = path.continuous(train, participants - 1)

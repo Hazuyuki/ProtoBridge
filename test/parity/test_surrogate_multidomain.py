@@ -897,3 +897,34 @@ def test_ordered_stripes_with_notification_barrier():
         row = stripes.measure(matches[0], 30, layout, size, curve)
         assert row["status"] == "complete", row
         assert row["abs_error_pct"] < 5
+
+
+@pytest.mark.parametrize(
+    "op,ranks,lanes,bulk,rate,latency,size,iterations",
+    [
+        ("fanout", 3, 4, 524288, 400, 80, 2621439, 3),
+        ("incast", 3, 4, 65536, 160, 135, 330412, 2),
+        ("alltoall", 5, 3, 524288, 160, 360, 7864316, 1),
+        ("allreduce", 4, 2, 16384, 400, 360, 305689, 1),
+        ("allreduce", 4, 1, 16384, 800, 510, 196607, 1),
+        ("reducescatter", 16, 3, 524288, 160, 80, 3116, 1),
+        ("reducescatter", 5, 12, 16384, 160, 80, 1376, 1),
+    ],
+)
+def test_ring_relay_lane_and_spray_cursor(op, ranks, lanes, bulk, rate, latency, size, iterations):
+    flags = dict(
+        numGpus=ranks,
+        topology="ring",
+        numLanes=lanes,
+        bandwidth=rate,
+        latency=latency,
+        collective=op,
+        bulkChunkSize=bulk,
+        dataSize=size,
+        startupDelay=1,
+    )
+    if iterations > 1:
+        flags.update(p2pIterations=iterations, rootRank=2)
+    elif op != "alltoall":
+        flags["algorithm"] = "fullmesh"
+    compare(flags, 0.02)

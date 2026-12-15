@@ -103,6 +103,14 @@ rank and extends the observed cadence. A multi-host ring reserves local
 lanes and actual uplinks. Opposite directions can use different uplinks
 at the transition from ReduceScatter to AllGather.
 
+On a physical ring, an endpoint can inject on several lanes, while a relay
+uses one device per direction. A full exchange tracks the spray position
+across destinations and phases. Each hop removes one destination from the
+forwarded traffic. The model sums the serialization on the relay device,
+the gaps on the final short hops, and an estimate of the reverse credits
+that share the busy device. It does not reconstruct individual credit
+arrival times.
+
 For NCCL, LL carries 64 bytes per 128 wire bytes and LL128 carries 120 per
 128. SIMPLE uses `protocolWireEfficiency`. `forceProtocol` values 1, 2 and
 3 select LL, LL128 and SIMPLE where supported.
