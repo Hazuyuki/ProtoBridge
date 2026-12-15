@@ -12,6 +12,7 @@ from functools import lru_cache
 from numbers import Integral, Real
 
 from .fabric import ceildiv, ns
+from .read_ports import ordered_reads
 
 
 @dataclass(frozen=True)
@@ -388,7 +389,7 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
     edge_head, edge_cost, edge_mrd = access_port
     fixed = len(path) * c.pcieLinkLatencyNs + (len(path) - 1) * c.pcieSwitchLatencyNs
 
-    def rotation(bidirectional):
+    def rotation(bidirectional, count):
         fill = fixed + 2 * edge_head
         interference = 0
         if read:
@@ -402,12 +403,20 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
             fill += head + (mrd if read else 0)
             drain = max(drain, cost - head)
             if read:
+                # Aligned groups have matching ordinal positions across
+                # rotations. If the trunk leaves enough edge service
+                # exposed, a blocked request can gate several GPUs.
+                if pattern == "aligned" and cost < 2 * edge_cost:
+                    shared = ordered_reads(c, int(size), trunk_lanes, bidirectional, count)
+                    if shared is not None:
+                        base = count * max(single.duration_ns, fill + drain)
+                        return max(base, shared), max(0, shared - base)
                 interference = _read_contention(
                     c, single, g, access_port, trunk_port, bidirectional
                 )
         base = max(single.duration_ns, fill + drain)
         elapsed = max(base, fill + drain + interference)
-        return elapsed, elapsed - base
+        return count * elapsed, count * (elapsed - base)
 
     # In an even switch ring, only the opposite group sends back on the
     # same switch pair. The other offsets use different return paths.
@@ -417,9 +426,9 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
     duration = contention = 0
     for paired, count in ((True, duplex), (False, rounds - duplex)):
         if count:
-            elapsed, exposed = rotation(paired)
-            duration += count * elapsed
-            contention += count * exposed
+            elapsed, exposed = rotation(paired, count)
+            duration += elapsed
+            contention += exposed
     copies = rounds * c.ranks
     requests = copies * single.read_requests
     completions = copies * single.completion_tlps

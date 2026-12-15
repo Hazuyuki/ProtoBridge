@@ -690,6 +690,34 @@ def test_mesh_read_window_and_narrow_access_links(n, g, delay, size):
     )
 
 
+@pytest.mark.parametrize(
+    "n,g,generation,lanes,delay,size",
+    [
+        (4, 8, 3, 2, 80, 8031),
+        (5, 16, 4, 2, 30, 6753),
+        (3, 12, 4, 4, 30, 53635),
+    ],
+)
+def test_ordered_reads_share_the_switch_input(n, g, generation, lanes, delay, size):
+    # An earlier read can stall every later ordinal on the same trunk.
+    # The second case also has pending control traffic across rotations.
+    mesh_result(
+        dict(
+            bytes=size,
+            operation="read",
+            pattern="aligned",
+            switches=n,
+            ranksPerSwitch=g,
+            generation=generation,
+            switchNs=delay,
+            accessLanes=lanes,
+            trunkLanes=32,
+            mps=512,
+            mrrs=256,
+        )
+    )
+
+
 def test_credit_updates_during_slow_access_completion():
     # The first CplD takes longer than one flight and credit cycle.
     # The final MRd is short, which changes the next rotation's start.

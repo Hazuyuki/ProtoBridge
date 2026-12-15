@@ -236,6 +236,36 @@ def test_pcie_exchange_only_reports_exposed_read_contention():
     assert busy.read_requests == 60 * busy.rounds * 48
 
 
+def test_shared_read_queue_samples_a_bounded_prefix(monkeypatch):
+    from surrogate import read_ports
+
+    calls = []
+    sample = read_ports._sample
+
+    def observe(*args):
+        calls.append(args)
+        return sample(*args)
+
+    monkeypatch.setattr(read_ports, "_sample", observe)
+    c = Scenario(numNodes=5, gpusPerNode=4, pcieGeneration=3, pcieLanes=4, pcieMrrs=256)
+
+    def exchange(config, size):
+        return pcie_exchange(config, "read", size, pattern="aligned", trunk_lanes=32)
+
+    exchange(c, 4096)  # issued requests fit the egress queue
+    exchange(replace(c, pcieMps=128), 65536)  # split completions
+    exchange(replace(c, pcieReplayBufferBytes=512), 65536)
+    assert not calls
+    small = exchange(c, 1 << 20)
+    large = exchange(c, 1 << 30)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert large.duration_ns > small.duration_ns > 0
+    assert large.read_requests == 1024 * small.read_requests
+    assert large.tlp_hops == 1024 * small.tlp_hops
+    exchange(c, (1 << 20) + 17)
+    assert calls[-1][-2] == 17
+
+
 def test_pcie_hierarchy_uses_local_and_direct_pcie_stages():
     c = Scenario(**HIER, dataSize=4 << 20)
     result = pcie_hierarchy(c, "read")
