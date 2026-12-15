@@ -18,10 +18,16 @@ int
 main(int argc, char* argv[])
 {
     uint32_t bytes = 4096, switchNs = 100;
+    uint32_t generation = 4, gpu0Lanes = 16, gpu1Lanes = 16, trunkLanes = 16, nicLanes = 16;
     uint64_t stopUs = 100000;
     CommandLine cmd(__FILE__);
     cmd.AddValue("bytes", "Bytes read from GPU0, then written to GPU1", bytes);
     cmd.AddValue("switchNs", "Illustrative forwarding delay per PCIe switch", switchNs);
+    cmd.AddValue("generation", "PCIe generation (3, 4 or 5)", generation);
+    cmd.AddValue("gpu0Lanes", "Negotiated GPU0 link width", gpu0Lanes);
+    cmd.AddValue("gpu1Lanes", "Negotiated GPU1 link width", gpu1Lanes);
+    cmd.AddValue("trunkLanes", "Negotiated link width between switches", trunkLanes);
+    cmd.AddValue("nicLanes", "Negotiated NIC link width", nicLanes);
     cmd.AddValue("stopUs", "Simulation deadline in microseconds", stopUs);
     cmd.Parse(argc, argv);
     NS_ABORT_MSG_IF(!bytes || bytes > (64u << 20) || switchNs > 1000000000,
@@ -30,7 +36,7 @@ main(int argc, char* argv[])
                     "Use a positive deadline of at most 1000 seconds");
 
     PcieConfig config;
-    config.generation = 4;
+    config.generation = generation;
     config.lanes = 16;
     config.switchLatency = NanoSeconds(switchNs);
     auto fabric = CreateObject<PcieFabric>();
@@ -45,10 +51,10 @@ main(int argc, char* argv[])
     auto gpu1 = fabric->AddEndpoint("gpu1-hbm");
     auto nic = fabric->AddEndpoint("nic");
     fabric->AddLink(root, s0);
-    fabric->AddLink(s0, s1);
-    fabric->AddLink(gpu0, s0);
-    fabric->AddLink(gpu1, s1);
-    fabric->AddLink(nic, s1);
+    fabric->AddLink(s0, s1, trunkLanes);
+    fabric->AddLink(gpu0, s0, gpu0Lanes);
+    fabric->AddLink(gpu1, s1, gpu1Lanes);
+    fabric->AddLink(nic, s1, nicLanes);
 
     bool done = false;
     uint64_t completedNs = 0;
