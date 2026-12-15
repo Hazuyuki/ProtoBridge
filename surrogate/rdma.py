@@ -651,6 +651,60 @@ def _staged_cost(c, size, count):
     )
 
 
+def _incast(c, flow, size, dense, messages):
+    """Ordered reads on a NIC whose ingress also carries the reverse exchange.
+
+    Return the mean service at the last sender, the service before the
+    incast, the receive cost and any exposed part of a shared uplink burst.
+    """
+    blocked, sink = _duplex(c, flow, size)
+    source = flow.source
+    if messages == 1:
+        # One opposing write stream still shares bandwidth with MRds.
+        return max(source, sink), source, sink, 0
+    injection = messages * source
+    overlap = max(0, injection - (flow.ready - flow.service))
+    fraction = min(1, overlap / max(1, injection))
+    mean = source + round((blocked - source) * fraction)
+    if (
+        c.pcieModel != "tlp"
+        or c.rdmaDataPath == "staged"
+        or c.interNodeTopology not in ("host", "tor")
+    ):
+        return mean, mean, sink, 0
+
+    k = flow.network
+    if c.numNodes == 2:
+        # With dedicated ports and only one remote host, the last
+        # incoming burst has no following message to hold up.
+        if c.interNodeTopology == "tor":
+            mean = source + round((mean - source) * (messages - 1) / messages)
+        return mean, mean, sink, 0
+
+    # The initial outstanding window is already in flight when writes
+    # arrive. A second window can be fully delayed by the posted queue.
+    # Matched rails share the exposure over the other peer intervals.
+    outstanding = min(c.pcieTags * c.pcieMrrs, c.pcieMaxReadBytes, c.pcieCompletionBufferBytes)
+    window = source * outstanding / size
+    exposed = max(0, overlap - window)
+    spread = window if dense else window + (messages - 2) * source
+    fraction = min(1, exposed / max(1, spread))
+    delay = (blocked - source) * fraction
+    if dense and sink > k:
+        # The mean residual write burst ahead of a new MRd is half a
+        # burst, bounded by the backlog accumulated during one message.
+        residual = min(sink / 2, sink - k)
+        delay = max(delay, residual * min(1, exposed / max(1, window, source)))
+    source += round(delay)
+    stall = 0
+    if not dense and c.interNodeTopology == "host" and sink > k:
+        # Part of the first shared-trunk burst is hidden by the sender.
+        # Never charge more than the remaining work at the receiver.
+        burst = c.gpusPerNode * k
+        stall = round(max(0, min(burst - source, messages * sink - burst)) * fraction)
+    return source, mean, sink, stall
+
+
 def remote_phase(c, size, dense):
     """Return data-ready latency, CQ tail and a potential staging barrier."""
     if not size:
@@ -696,18 +750,8 @@ def remote_phase(c, size, dense):
         return max(ready, flow.ready - flow.service + wire), quiet, 0
     # Last destination in submission order waits for earlier messages,
     # then drains its fan-in. Parallel host trunks serialize independently.
-    source, sink = _duplex(c, flow, size)
-    # Incoming writes can block NIC reads only during the overlap with
-    # the reverse flow, after the pipeline fills.
-    injection = messages * flow.source
-    overlap = max(0, injection - (flow.ready - flow.service))
-    if messages == 1:
-        # A single opposing transfer cannot sustain an incast backlog.
-        # MRds still share upstream bandwidth with the peer's writes.
-        source = max(flow.source, sink)
-    else:
-        source = flow.source + round((source - flow.source) * min(1, overlap / max(1, injection)))
-    offset = (messages - 1) * max(source, flow.network)
+    source, mean, sink, stall = _incast(c, flow, size, dense, messages)
+    offset = (messages - 1) * max(source, flow.network) + stall
     drain = (messages - 1) * max(sink, flow.network)
     if staged:
         # The receive-side pool can block the next peer until H2D finishes.
@@ -717,8 +761,14 @@ def remote_phase(c, size, dense):
     if c.interNodeTopology == "host" and dense and not staged:
         # The final destination receives a full burst after the sender
         # drains earlier hosts and the trunk drains earlier local ranks.
-        lead = serial * max(source, k) + (g - 1) * max(g * k, source)
-        wire = max(wire, lead + messages * max(k, sink))
+        lead = serial * max(mean, k) + (g - 1) * max(g * k, mean)
+        drain_overlap = 0
+        if c.pcieModel == "tlp":
+            # Earlier groups can drain while the trunk is still busy.
+            # The last group cannot finish before its final byte arrives.
+            slack = (g - 1) * max(0, g * k - (n - 1) * sink)
+            drain_overlap = min(slack, messages * max(0, sink - k))
+        wire = max(wire, lead + messages * max(k, sink) - drain_overlap)
     busy = max(
         max(source, flow.service) + offset + drain,
         trunk * flow.network,

@@ -284,6 +284,38 @@ def test_against_packet_time(flags):
 
 
 @pytest.mark.parametrize(
+    "nodes,gpus,op,fabric,latency,bandwidth,shard",
+    [
+        (4, 4, "allgather", "host", 950, 400, 32 << 10),
+        (3, 4, "alltoall", "host", 250, 800, 64 << 10),
+        (3, 2, "alltoall", "tor", 950, 800, 128 << 10),
+        (2, 2, "alltoall", "tor", 250, 800, 64 << 10),
+    ],
+)
+def test_gpudirect_reverse_writes(nodes, gpus, op, fabric, latency, bandwidth, shard):
+    """Exercise shared trunks, independent ports and the first in-flight read window."""
+    compare(
+        dict(
+            HIER,
+            numNodes=nodes,
+            gpusPerNode=gpus,
+            collective=op,
+            dataSize=nodes * gpus * shard,
+            interNodeTopology=fabric,
+            interNodeLatency=latency,
+            interNodeBandwidth=bandwidth,
+            startupDelay=1,
+            interNodeStartup=1,
+            linksPerGpu=4,
+            rdmaDataPath="gpudirect",
+            rdmaInitiator="cpu",
+            rdmaSubmission="detailed",
+            pcieModel="tlp",
+        )
+    )
+
+
+@pytest.mark.parametrize(
     "options",
     [
         # Short copies can overlap their flight. Batch completion depends on
