@@ -604,6 +604,26 @@ def test_mesh_read_window_and_narrow_access_links(n, g, delay, size):
     )
 
 
+def test_credit_updates_during_slow_access_completion():
+    # The first CplD takes longer than one flight and credit cycle.
+    # The final MRd is short, which changes the next rotation's start.
+    mesh_result(
+        dict(
+            bytes=23694,
+            operation="read",
+            pattern="aligned",
+            switches=5,
+            ranksPerSwitch=12,
+            generation=3,
+            switchNs=20,
+            accessLanes=2,
+            trunkLanes=32,
+            mps=512,
+            mrrs=512,
+        )
+    )
+
+
 @pytest.mark.parametrize("op", validation.COLLECTIVES)
 @pytest.mark.parametrize("transfer", ["write", "read"])
 def test_pcie_hierarchy_against_barrier_separated_packet_runs(op, transfer):

@@ -221,7 +221,11 @@ def pcie_transfer(
 
 @dataclass(frozen=True)
 class PcieExchange:
-    """Synchronized exchange, counting transactions across all endpoints."""
+    """Synchronized exchange, counting transactions across all endpoints.
+
+    read_contention_ns is the part of duration_ns exposed by interference
+    between requests and completions beyond the basic link/window costs.
+    """
 
     duration_ns: int
     rounds: int
@@ -229,6 +233,7 @@ class PcieExchange:
     completion_tlps: int
     write_tlps: int
     tlp_hops: int
+    read_contention_ns: int = 0
 
 
 def _mesh_port(c, size, read, lanes, flows, *, trunk=False, bidirectional=True):
@@ -330,13 +335,25 @@ def _read_contention(c, single, flows, access_port, trunk_port, bidirectional):
         # Several completions can share a credit update. A busy trunk
         # hides stalls during both the initial burst and the steady train.
         blocked *= min(1, 1 / load) * min(1, edge / trunk)
-    elif mrd * c.pcieAckEvery < c.pcieAckDelayNs:
-        # The initial request burst gets cumulative ACKs before the
-        # timer fires, while completions return credits individually.
-        # Approximate the chance that both access queues are occupied
-        # by the product of their estimated utilizations.
-        utilization = min(1, burst * flows * load / capacity)
-        blocked *= utilization**2
+    else:
+        # A completion occupies the link for at least one credit-update
+        # period. Only reads issued during the flight and first credit
+        # cycle can overlap it at both ends of the access link.
+        live = min(1, (flight + c.pcieCreditUpdateNs) / head)
+        outstanding = burst * flows
+        headers = c.pcieNonPostedHeaderCredits
+        if mrd * c.pcieAckEvery < c.pcieAckDelayNs:
+            # Cumulative ACKs allow the initial reads to run ahead. If
+            # the first CplD is still serializing, some requests can wait
+            # in the ingress credit window outside the egress queue.
+            live *= min(1, outstanding * load / capacity)
+            if flight < head:
+                live *= min(1, outstanding / (capacity + headers))
+        else:
+            # With timer-driven ACKs, read admission is gated by the
+            # non-posted header credits on the trunk.
+            blocked *= min(1, outstanding * load / headers)
+        blocked *= live**2
 
     # An idle edge can absorb the additional work. Conversely, at most
     # two independent trunk directions can interfere with one edge. For
@@ -373,6 +390,7 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
 
     def rotation(bidirectional):
         fill = fixed + 2 * edge_head
+        interference = 0
         if read:
             fill += fixed + 2 * edge_mrd
         drain = edge_cost - edge_head
@@ -384,20 +402,27 @@ def pcie_exchange(c, operation, size, *, pattern="alltoall", trunk_lanes=16):
             fill += head + (mrd if read else 0)
             drain = max(drain, cost - head)
             if read:
-                drain += _read_contention(c, single, g, access_port, trunk_port, bidirectional)
-        return max(single.duration_ns, fill + drain)
+                interference = _read_contention(
+                    c, single, g, access_port, trunk_port, bidirectional
+                )
+        base = max(single.duration_ns, fill + drain)
+        elapsed = max(base, fill + drain + interference)
+        return elapsed, elapsed - base
 
     # In an even switch ring, only the opposite group sends back on the
     # same switch pair. The other offsets use different return paths.
     peers = g if pattern == "alltoall" else 1
     rounds = g - 1 if n == 1 else (n - 1) * peers
     duplex = rounds if n == 1 else peers if n % 2 == 0 else 0
-    duration = duplex * rotation(True) if duplex else 0
-    if duplex < rounds:
-        duration += (rounds - duplex) * rotation(False)
+    duration = contention = 0
+    for paired, count in ((True, duplex), (False, rounds - duplex)):
+        if count:
+            elapsed, exposed = rotation(paired)
+            duration += count * elapsed
+            contention += count * exposed
     copies = rounds * c.ranks
     requests = copies * single.read_requests
     completions = copies * single.completion_tlps
     writes = copies * single.write_tlps
     hops = len(path) * (requests + completions + writes)
-    return PcieExchange(duration, rounds, requests, completions, writes, hops)
+    return PcieExchange(duration, rounds, requests, completions, writes, hops, contention)

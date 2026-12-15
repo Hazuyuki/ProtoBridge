@@ -220,10 +220,20 @@ def test_pcie_mesh_link_sharing_and_rotation():
     assert dense.rounds == 24 and aligned.rounds == 3
     assert dense.write_tlps == 32 * 24 * 256
     assert dense.tlp_hops == dense.write_tlps * 3
+    assert not dense.read_contention_ns
     assert dense.duration_ns == 8 * aligned.duration_ns
     assert dense.duration_ns < pcie_exchange(c, "write", 65536, trunk_lanes=4).duration_ns
     with pytest.raises(ValueError):
         pcie_exchange(Scenario(), "read", 1024, pattern="aligned")
+
+
+def test_pcie_exchange_only_reports_exposed_read_contention():
+    c = Scenario(numNodes=5, gpusPerNode=12, pcieLanes=2, pcieGeneration=3, pcieMps=512)
+    isolated = pcie_exchange(c, "read", 512, pattern="aligned", trunk_lanes=32)
+    assert not isolated.read_contention_ns
+    busy = pcie_exchange(c, "read", 24 << 10, pattern="aligned", trunk_lanes=32)
+    assert 0 < busy.read_contention_ns < busy.duration_ns
+    assert busy.read_requests == 60 * busy.rounds * 48
 
 
 def test_pcie_hierarchy_uses_local_and_direct_pcie_stages():
