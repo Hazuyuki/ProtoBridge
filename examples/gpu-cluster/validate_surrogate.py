@@ -528,13 +528,16 @@ def packet_phases(flags):
 def predict(domain, flags):
     if domain == INTEGRATED:
         options = dict(flags, **local_preset(flags["startupDelay"]))
-        total, _ = predict(COMPOSED, options)
+        inputs = flags.copy()
+        direction = inputs.pop("pcieHierarchy")
+        trunk = inputs.pop("pcieTrunkLanes")
+        result = pcie_hierarchy(Scenario.pcie_collective(**inputs), direction, trunk_lanes=trunk)
         counts = defaultdict(int)
         for tag, phase in packet_phases(options):
             if tag == MESH:
                 for key, value in predict(tag, phase)[1].items():
                     counts[key] += value
-        return total, dict(counts)
+        return result.total_ns, dict(counts)
     if domain == COMPOSED:
         options = flags.copy()
         direction = options.pop("pcieHierarchy")

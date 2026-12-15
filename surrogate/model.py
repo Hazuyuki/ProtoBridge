@@ -413,7 +413,10 @@ def _hierarchy(c, pcie_operation=None, trunk_lanes=16):
                 pending -= compute
                 reuse -= compute
     if ar:
-        start = _phase_start(c, True, segment) + extra
+        # The PCIe example launches two standalone local injectors with
+        # the same explicit delay. Network hierarchies apply the override
+        # to the first stage only and then use the local startup table.
+        start = _phase_start(c, True, segment, first=bool(pcie_operation)) + extra
         service = local_exchange(c, local, "SIMPLE", g)
         yield Stage("local allgather", "scaleup", start + service, "SIMPLE", start)
         pending -= start + service

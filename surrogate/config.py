@@ -180,6 +180,25 @@ class Scenario:
     pcieCreditUpdateNs: int = 50
     pcieAckDelayNs: int = 50
 
+    @classmethod
+    def pcie_collective(cls, **options):
+        """Match the local GPU fabric and workload defaults in pcie-collective.cc."""
+        defaults = dict(
+            algorithm="hierarchical",
+            numNodes=2,
+            gpusPerNode=4,
+            dataSize=65536,
+            intraNodeTopology="fullmesh",
+            intraNodeAlgorithm="fullmesh",
+            protocolModel="ns3::McclProtocolModel",
+            fabricType="MetaXLink",
+            forceProtocol=3,
+            bandwidth=225,
+            latency=135,
+            startupDelay=3500,
+        )
+        return cls(**{**defaults, **parse_flags(options)})
+
     @property
     def ranks(self):
         return self.numGpus if self.numNodes == 1 else self.numNodes * self.gpusPerNode

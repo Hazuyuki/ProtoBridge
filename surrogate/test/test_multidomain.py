@@ -266,6 +266,20 @@ def test_shared_read_queue_samples_a_bounded_prefix(monkeypatch):
     assert calls[-1][-2] == 17
 
 
+def test_pcie_collective_launch_is_per_local_injector(capsys):
+    main(["--pcieHierarchy=read"])
+    defaults = json.loads(capsys.readouterr().out)
+    expected = pcie_hierarchy(Scenario.pcie_collective(), "read").as_dict()
+    assert defaults == json.loads(json.dumps(expected))
+    assert defaults["ranks"] == 8 and defaults["data_bytes"] == 65536
+    assert [s["startup_ns"] for s in defaults["stages"]] == [3500, 0, 0, 3500]
+    c = Scenario.pcie_collective(startupDelay="17")
+    result = pcie_hierarchy(c, "read")
+    assert defaults["total_ns"] - result.total_ns == 2 * (3500 - 17)
+    # gpu-cluster-sim continues to use its phase-specific startup table.
+    assert estimate(c).stages[-1].startup_ns == c.startupSIMPLE
+
+
 def test_pcie_hierarchy_uses_local_and_direct_pcie_stages():
     c = Scenario(**HIER, dataSize=4 << 20)
     result = pcie_hierarchy(c, "read")

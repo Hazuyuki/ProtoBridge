@@ -37,7 +37,7 @@ def main(argv=None):
     mode.add_argument(
         "--pcieHierarchy",
         choices=("read", "write"),
-        help="Use PCIe between hierarchical groups, dataSize per tensor",
+        help="Use pcie-collective defaults for GPU groups joined by PCIe, dataSize per tensor",
     )
     parser.add_argument("--pcieTrunkLanes", type=int, help="Link width between PCIe switches")
     parser.add_argument(
@@ -96,11 +96,10 @@ def main(argv=None):
                 parser.error("An explicit PCIe exchange requires the TLP model")
             trunk = 16 if trunk is None else trunk
             if hierarchy:
-                args.setdefault("algorithm", "hierarchical")
-            c = Scenario(**parse_flags(args))
-            if hierarchy:
+                c = Scenario.pcie_collective(**args)
                 result = pcie_hierarchy(c, hierarchy, trunk_lanes=trunk).as_dict()
             else:
+                c = Scenario(**parse_flags(args))
                 out = pcie_exchange(
                     c, exchange, c.dataSize, pattern=pattern or "alltoall", trunk_lanes=trunk
                 )
