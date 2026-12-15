@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Finite staging pools in a synchronous, detailed RDMA exchange.
+
+Each record represents one entire work request, including all its MTUs and
+TLPs. The critical path follows the availability of bytes in two different
+pools. Source bytes return at CQ observation, destination bytes after H2D.
+"""
+
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from heapq import heappop, heappush
+
+from .fabric import ceildiv, ns
+
+# Limit the dependency graph. Larger workloads use the steady rates in rdma.py.
+MAX_REQUESTS = 8192
+MAX_REQUESTS_PER_RANK = 256
+_RELEASE, _SEND, _TRUNK, _RECEIVE, _WRITE, _ACK = range(6)
+
+
+def _controls(c, size):
+    """Return-link ACK and credit-update traffic for a stream of posted writes."""
+    packets = ceildiv(size, c.pcieMps)
+    step = max(1, ns(c.pcieMps + 24, c.pcie_rate))
+    update = max(1, ceildiv(c.pcieCreditUpdateNs, step))
+    ack = min(c.pcieAckEvery, max(1, ceildiv(c.pcieAckDelayNs, step)))
+    return (packets // update + packets // ack) * max(1, ns(8, c.pcie_rate))
+
+
+@dataclass(frozen=True)
+class StagedWork:
+    size: int
+    submit: int
+    issue_gap: int
+    upload: int
+    d2h: int
+    h2d: int
+    download: int
+    requests: int
+    head: int
+    fill: int
+    wire: int
+    source: int
+    sink: int
+    ack: int
+
+
+class StagedExchange:
+    """Schedule ordered peer writes over host trunks or a ToR."""
+
+    def __init__(self, c, chunks, dense, queue_ns):
+        self.c = c
+        self.shared = c.pcieTopology == "switch"
+        self.queue_ns = queue_ns
+        self.sequence = []
+        g = c.gpusPerNode
+        for rank in range(c.ranks):
+            # Each source skips its own host. Reductions use matching rails.
+            peers = range(c.ranks) if dense else range(rank % g, c.ranks, g)
+            self.sequence.append(
+                [(peer, chunk) for peer in peers if peer // g != rank // g for chunk in chunks]
+            )
+        self.total = sum(w.size for _, w in self.sequence[0])
+        self.fits = self.total <= c.rdmaStagingBufferBytes
+        self.events = []
+        self.control = {size: _controls(c, size) for size in {w.size for w in chunks}}
+        self.index = [0] * c.ranks
+        self.available = [c.rdmaStagingBufferBytes] * c.ranks
+        self.pending = [deque() for _ in range(c.ranks)]
+        self.waiting = [deque() for _ in range(c.ranks)]
+        self.sendq = [deque() for _ in range(c.ranks)]
+        self.reads = [deque() for _ in range(c.ranks)]
+        self.issued = [0] * c.ranks
+        self.tx = [0] * c.ranks
+        self.rx = [0] * c.ranks
+        self.dma = [0] * c.ranks
+        self.write = [0] * c.ranks
+        self.deliver = [0] * c.ranks
+        self.up = [0] * c.numNodes
+        self.down = [0] * c.numNodes
+        self.window = min(c.pcieMaxReadBytes, c.pcieCompletionBufferBytes, c.pcieTags * c.pcieMrrs)
+        self.gaps = [deque(maxlen=c.pcieQueuePackets) for _ in range(c.numNodes)]
+        self.trunk = defaultdict(int)
+        self.allocated = [0] * c.ranks
+        self.ready = self.quiet = self.reuse = 0
+
+    def _launch(self, now, src):
+        """Reserve whole bytes in issue order, including a short final chunk."""
+        g = self.c.gpusPerNode
+        host = src // g
+        group = []
+        sequence = self.sequence[src]
+        upload = 0
+        while self.index[src] < len(sequence):
+            k = self.index[src]
+            _, w = sequence[k]
+            if self.available[src] < w.size:
+                break
+            self.available[src] -= w.size
+            self.index[src] += 1
+            start = max(self.dma[src], now)
+            if self.shared:
+                start = max(self.up[host], start)
+                self.up[host] = start + w.upload
+            self.dma[src] = start + w.upload
+            upload += w.upload
+            # In the initial synchronized burst, all g GPUs share the uplink.
+            finish = g * upload if self.shared and not now else self.dma[src]
+            group.append((finish, k, w))
+        pending = self.sendq[src]
+        idle = not pending
+        for finish, k, w in group:
+            # A GPU doorbell cannot pass outstanding D2H writes from the
+            # same requester. A CPU can ring after the individual copy.
+            if self.c.rdmaInitiator == "gpu":
+                finish = group[-1][0]
+            ready = max(self.issued[src], finish + w.d2h - w.upload + w.submit)
+            self.issued[src] = ready + w.issue_gap
+            pending.append((ready, k))
+        if idle and pending:
+            self._arm_send(src, now)
+
+    def _arm_send(self, src, now):
+        """Schedule only the FIFO head, allowing reads ahead of transmission."""
+        ready, k = self.sendq[src][0]
+        ready = max(ready, now)
+        if self.shared:
+            # Several short payloads may share the NIC's read window.
+            # Recycle their slots on DMA completion. A large transfer
+            # monopolizes the window until its last batch of reads.
+            active = self.reads[src]
+            w = self.sequence[src][k][1]
+            while active and active[0][0] <= ready:
+                active.popleft()
+            used = min(self.window, w.size) + sum(amount for _, amount, _ in active)
+            tags = min(self.c.pcieTags, ceildiv(w.size, self.c.pcieMrrs)) + sum(
+                n for _, _, n in active
+            )
+            while used > self.window or tags > self.c.pcieTags:
+                end, amount, n = active.popleft()
+                ready = max(ready, end)
+                used -= amount
+                tags -= n
+        else:
+            ready = max(ready, self.tx[src])
+        heappush(self.events, (ready, _SEND, src, k))
+
+    def _down(self, now, host, service, w):
+        """Reserve downstream bandwidth after a host-memory read.
+
+        The receiver may already have scheduled a future H2D copy. A read
+        fitting one tag window can use the idle interval before that copy,
+        allowing for a queue of older writes at its requester.
+        """
+        holes = self.gaps[host]
+        if w.size <= self.window and now < self.down[host]:
+            for i, (a, b) in enumerate(holes):
+                start = max(a, now)
+                if start + service + self.queue_ns <= b:
+                    holes[i] = (start + service, b)
+                    return start
+        start = max(now, self.down[host])
+        if now > self.down[host]:
+            holes.append((self.down[host], now))
+        self.down[host] = start + service
+        return start
+
+    def _send(self, now, src, k, w):
+        host = src // self.c.gpusPerNode
+        issued = now
+        self.sendq[src].popleft()
+        # At the NIC a non-posted read waits behind ordered PCIe writes.
+        now = max(now, min(self.write[src], now + self.queue_ns))
+        if self.shared:
+            if self.c.rdmaInitiator == "cpu":
+                now += min(self.queue_ns, max(0, self.up[host] - now))
+            self.up[host] = max(self.up[host], now) + w.requests
+            now = self._down(now, host, w.source + self.control[w.size], w)
+        finish = now + w.source + (self.control[w.size] if self.write[src] > now else 0)
+        if self.shared:
+            active = self.reads[src]
+            tags = min(self.c.pcieTags, ceildiv(w.size, self.c.pcieMrrs))
+            end = max(finish, active[-1][0]) if active else finish
+            active.append((end, min(w.size, self.window), tags))
+        self.tx[src] = max(finish, max(self.tx[src], now) + w.wire)
+        if self.sendq[src]:
+            self._arm_send(src, issued)
+        step = _TRUNK if self.c.interNodeTopology == "host" else _RECEIVE
+        heappush(self.events, (self.tx[src], step, src, k))
+
+    def _forward(self, now, step, src, k):
+        """The switch interleaves simultaneous arrivals at fragment granularity."""
+        groups = defaultdict(list)
+        g = self.c.gpusPerNode
+        while True:
+            dst, w = self.sequence[src][k]
+            port = (src // g, dst // g) if step == _TRUNK else dst
+            groups[port].append((src, k, w))
+            if not self.events or self.events[0][:2] != (now, step):
+                break
+            _, _, src, k = heappop(self.events)
+        free = self.trunk if step == _TRUNK else self.rx
+        for port, arrivals in groups.items():
+            start = max(now - arrivals[0][2].wire, free[port])
+            end = start + sum(work.wire for _, _, work in arrivals)
+            free[port] = end
+            for index, (src, k, w) in enumerate(arrivals):
+                following = len(arrivals) - 1 - index
+                if step == _TRUNK:
+                    heappush(self.events, (end - following * w.head, _RECEIVE, src, k))
+                else:
+                    # With all receives posted, DMA can stream during the
+                    # burst. With a finite pool, its releases follow the
+                    # last fragment of each interleaved transfer.
+                    spacing = w.wire if self.fits else w.head
+                    tail = end - following * spacing
+                    heappush(self.events, (tail + w.fill - w.sink, _WRITE, src, k))
+
+    def _receive(self, now, src, k, dst, w):
+        # AcquireReceiveStaging grants buffers in FIFO order. Until the
+        # head can run, leave the shared bus available for other ranks.
+        q = self.pending[dst]
+        if not q or q[0] != (src, k):
+            q.append((src, k))
+            if len(q) > 1:
+                return
+        host = dst // self.c.gpusPerNode
+        start = max(now, self.write[dst])
+        occupied = self.waiting[dst]
+        while self.allocated[dst] + w.size > self.c.rdmaStagingBufferBytes:
+            release, size = occupied[0]
+            if release > now:
+                heappush(self.events, (release, _WRITE, src, k))
+                return
+            occupied.popleft()
+            self.allocated[dst] -= size
+        q.popleft()
+        if q:
+            heappush(self.events, (now, _WRITE, *q[0]))
+        self.allocated[dst] += w.size
+        if self.shared:
+            start = max(start, self.up[host])
+            self.up[host] = start + w.sink + self.control[w.size]
+        done = start + w.sink
+        if not self.shared and self.tx[dst] > start:
+            done += min(self.tx[dst] - start, w.requests + self.control[w.size])
+        self.write[dst] = done
+        # The bulk path acknowledges the host copy before the GPU copy.
+        heappush(self.events, (done, _ACK, src, k))
+        start = max(done, self.deliver[dst], self.dma[dst])
+        if self.shared:
+            self.up[host] = max(start, self.up[host]) + w.requests
+            start = self._down(start, host, w.download + self.control[w.size], w)
+        self.deliver[dst] = start + w.download
+        occupied.append((start + w.h2d, w.size))
+        self.ready = max(self.ready, start + w.h2d)
+
+    def _queue_drain(self):
+        """Approximate queue drain missed by scheduling whole WRs.
+
+        The PCIe requester can leave a queue of posted writes in front
+        of a read when a staging pool turns over. Count one such queue
+        per turnover, bounded by one chunk from each submitting port.
+        CPU doorbells can arrive while other GPU copies are still being
+        issued. On the shared link, reads beyond the first tag window
+        must also wait for those copies. These waits overlap.
+        """
+        c = self.c
+        w = self.sequence[0][0][1]
+        ports = c.gpusPerNode if self.shared else 1
+        turns = (self.total - 1) // c.rdmaStagingBufferBytes
+        drain = turns * min(self.queue_ns, w.upload)
+        if self.shared and c.rdmaInitiator == "cpu" and w.size > self.window:
+            peers = len({peer for peer, _ in self.sequence[0]})
+            concurrent = min(peers, c.rdmaStagingBufferBytes // w.size)
+            spill = (w.size - self.window) / w.size
+            delay = min(self.queue_ns, spill * w.upload) + min(self.queue_ns, spill * w.source)
+            drain = max(drain, round((concurrent - 1) * delay))
+        return ports * drain
+
+    def run(self):
+        """Return data-ready time, CQ tail and wait for the next phase's first WR."""
+        g = self.c.gpusPerNode
+        for src in range(self.c.ranks):
+            self._launch(0, src)
+        while self.events:
+            now, step, src, k = heappop(self.events)
+            dst, w = self.sequence[src][k]
+            if step == _RELEASE:
+                self.available[src] += w.size
+                self._launch(now, src)
+                first = self.sequence[src][0][1].size
+                if (
+                    self.index[src] == len(self.sequence[src])
+                    and self.available[src] - w.size < first <= self.available[src]
+                ):
+                    self.reuse = max(self.reuse, now)
+            elif step == _SEND:
+                self._send(now, src, k, w)
+            elif step in (_TRUNK, _RECEIVE):
+                self._forward(now, step, src, k)
+            elif step == _WRITE:
+                self._receive(now, src, k, dst, w)
+            else:
+                # An ACK queues behind data in the reverse direction. A
+                # shared root can reserve DMA bandwidth ahead of NIC issue.
+                tx = min(self.tx[dst], now + w.wire) if self.shared else self.tx[dst]
+                ack = max(now, tx, self.trunk[dst // g, src // g], self.rx[src]) + w.ack
+                heappush(self.events, (ack, _RELEASE, src, k))
+                self.quiet = max(self.quiet, ack)
+        return (
+            self.ready + self._queue_drain(),
+            max(0, self.quiet - self.ready),
+            max(0, self.reuse - self.ready),
+        )

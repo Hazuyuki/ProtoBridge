@@ -1,0 +1,409 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Deterministic model contracts. No simulator or optional Python packages."""
+
+import json
+from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
+
+import pytest
+
+from surrogate import (
+    Scenario,
+    StripedLayout,
+    StripedWrites,
+    Surrogate,
+    estimate,
+    pcie_exchange,
+    pcie_hierarchy,
+    pcie_transfer,
+)
+from surrogate.__main__ import main
+from surrogate.fabric import wire_bytes
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFIG = ROOT / "configs" / "protocol_configs"
+HOSTS = dict(numNodes=2, gpusPerNode=4, interNodeTopology="host", interNodeLatency=1000)
+HIER = dict(HOSTS, algorithm="hierarchical")
+RDMA = dict(HOSTS, collective="rdma", algorithm="p2p", rdmaSubmission="detailed", pcieModel="tlp")
+
+
+def test_no_simulator_no_files(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("Unexpected file or subprocess access during prediction")
+
+    monkeypatch.setattr("subprocess.Popen", fail)
+    monkeypatch.setattr("builtins.open", fail)
+    monkeypatch.setattr(Path, "open", fail)
+    assert Surrogate(**HIER).predict(1 << 20) > 0
+    assert Surrogate(**RDMA).predict(1 << 20, rdmaDataPath="staged") > 0
+
+
+def test_immutable_scenario_overrides_and_units():
+    model = Surrogate(numGpus="8", topology="switched", algorithm="ring")
+    baseline = model.estimate()
+    with pytest.raises(FrozenInstanceError):
+        model.scenario.dataSize = 1
+    other = model.estimate(67108864, algorithm="tree", forceProtocol="3")
+    assert other == estimate(
+        replace(model.scenario, dataSize=67108864, algorithm="tree", forceProtocol=3)
+    )
+    assert other.total_ns == sum(s.duration_ns for s in other.stages)
+    assert other.total_us == other.total_ns / 1000 == other.as_dict()["total_us"]
+    assert model.estimate() == baseline
+    assert model.predict() == baseline.total_us
+    with pytest.raises(ValueError, match="only once"):
+        model.predict(8, dataSize=8)
+
+
+def test_protocol_bytes_and_thresholds():
+    c = Scenario()
+    assert [c.protocol(size) for size in (8191, 8192, 2097151, 2097152)] == [
+        "LL",
+        "LL128",
+        "LL128",
+        "SIMPLE",
+    ]
+    assert wire_bytes(c, 65, "LL") == 256
+    assert wire_bytes(c, 121, "LL128") == 256
+    assert wire_bytes(c, 95, "RoCE") == 100
+    assert wire_bytes(c, 95, "SIMPLE") == 95
+    assert replace(c, forceProtocol=3).protocol(1) == "SIMPLE"
+    assert replace(c, fecN=544, fecK=514, fecT=15).encoded(643) == 2 * 680
+
+
+def test_direct_and_switched_packet_ledger():
+    # A 959 B payload takes 10 ns at 800 Gb/s with a 41 B first-hop header.
+    model = Surrogate(collective="p2p", forceProtocol=3, bandwidth=800, latency=17)
+    assert model.estimate(959, topology="fullmesh").total_ns == 17 + 10
+    assert (
+        model.estimate(959, topology="switched", switchCutThroughDelay=31).total_ns
+        == 2 * 17 + 31 + 2 * 10
+    )
+    assert (
+        model.estimate(959, topology="switched", p2pIterations=7).total_ns == 2 * 17 + 200 + 8 * 10
+    )
+
+
+def test_credit_window_and_parallel_lanes():
+    model = Surrogate(topology="switched", collective="p2p", bulkChunkSize=4096, forceProtocol=3)
+    size = 16 << 20
+    unmanaged = model.predict(size)
+    assert model.predict(size, linksPerGpu=24) < model.predict(size, linksPerGpu=4) < unmanaged
+    assert model.predict(size, vcCredits=1) > unmanaged
+    assert model.predict(size, vcBufferSizeBytes=131072) == model.predict(size, vcCredits=1)
+
+
+def test_grouped_alltoall_launch_and_wire():
+    model = Surrogate(
+        topology="switched",
+        collective="alltoall",
+        p2pChannelsPerPeer=2,
+        startupLL=100,
+        startupSIMPLE=700,
+    )
+    at_limit = model.estimate(4 * 32768).stages[0]
+    beyond = model.estimate(4 * 32769).stages[0]
+    assert (at_limit.protocol, at_limit.startup_ns) == ("LL", 100)
+    assert (beyond.protocol, beyond.startup_ns) == ("SIMPLE", 700)
+    assert model.estimate(4 * 32769, startupAlltoAll=15).stages[0].startup_ns == 15
+    mc = dict(fabricType="MetaXLink", protocolModel="ns3::McclProtocolModel")
+    a = model.estimate(1 << 20, **mc, mcclOptimizationA2A=0)
+    b = model.estimate(1 << 20, **mc, mcclOptimizationA2A=1, mcclAllToAllDispatch="grouped_p2p")
+    assert a == b
+    assert a.total_ns < model.estimate(1 << 20, **mc).total_ns
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        (
+            "allreduce",
+            ("local reducescatter", "remote reducescatter", "remote allgather", "local allgather"),
+        ),
+        ("allgather", ("local allgather", "remote allgather")),
+        ("reducescatter", ("local reducescatter", "remote reducescatter")),
+        ("alltoall", ("local alltoall", "remote alltoall")),
+    ],
+)
+def test_hierarchy_follows_phase_barriers(op, expected):
+    model = Surrogate(**HIER, collective=op, numGpus=123)
+    result = model.estimate(1 << 25)
+    assert result.ranks == 8
+    assert tuple(stage.name for stage in result.stages) == expected
+    assert all(s.protocol == ("SIMPLE" if s.domain == "scaleup" else "RoCE") for s in result.stages)
+    assert model.predict(1 << 25, interNodeBandwidth=100) > result.total_us
+    assert model.predict(1 << 25, bandwidth=100) > result.total_us
+
+
+def test_hierarchy_separates_launch_compute_and_rail_sharing():
+    model = Surrogate(
+        **HIER,
+        startupDelay=10,
+        interNodeStartup=125,
+        localComputeDelay=220,
+        interNodeComputeDelay=90,
+    )
+    stages = model.estimate(1 << 22).stages
+    assert [s.duration_ns for s in stages if s.domain == "compute"] == [220, 90]
+    assert stages[0].startup_ns == 10
+    assert [s.startup_ns for s in stages if s.domain == "scaleout"] == [125, 125]
+    assert model.predict(1 << 24, interNodeTopology="rail") < model.predict(1 << 24)
+    assert model.predict(1 << 24, interNodeTopology="leafspine", interNodeSpines=1) > model.predict(
+        1 << 24, interNodeTopology="leafspine", interNodeSpines=4
+    )
+
+
+def test_remote_boundary_and_fabric_selection():
+    model = Surrogate(**HOSTS, collective="p2p")
+    assert model.estimate(rootRank=0).stages[0].domain == "scaleup"
+    assert model.estimate(rootRank=3).stages[0].domain == "scaleout"
+    assert model.estimate(rootRank=7, interNodeFabricType="ETH").stages[0].protocol == "ETH"
+
+
+@pytest.mark.parametrize(
+    ("address", "size", "read", "cpl", "posted"),
+    [
+        (0, 0, 0, 0, 0),
+        (0, 8, 1, 1, 1),
+        (1, 512, 2, 3, 3),
+        (4095, 3, 2, 2, 2),
+        (0, 1025, 3, 5, 5),
+        (0, 1 << 36, 1 << 27, 1 << 28, 1 << 28),
+    ],
+)
+def test_pcie_transaction_counts(address, size, read, cpl, posted):
+    r = pcie_transfer(Scenario(), "read", size, address=address)
+    w = pcie_transfer(Scenario(), "write", size, address=address)
+    assert (r.read_requests, r.completion_tlps, r.write_tlps) == (read, cpl, 0)
+    assert (w.read_requests, w.completion_tlps, w.write_tlps) == (0, 0, posted)
+
+
+def test_pcie_mixed_hops_tags_and_credits():
+    c = Scenario()
+    size = 1 << 20
+    fast = pcie_transfer(c, "read", size, switches=2)
+    mixed = pcie_transfer(c, "read", size, link_lanes=(16, 8, 16))
+    slow = pcie_transfer(replace(c, pcieLanes=8), "read", size, switches=2)
+    assert fast == pcie_transfer(c, "read", size, link_lanes=(16, 16, 16))
+    assert fast.duration_ns < mixed.duration_ns < slow.duration_ns
+    assert mixed.read_requests == fast.read_requests == slow.read_requests
+    assert pcie_transfer(replace(c, pcieTags=1), "read", size).duration_ns > slow.duration_ns
+    assert (
+        pcie_transfer(replace(c, pciePostedHeaderCredits=1), "write", size).duration_ns
+        > fast.duration_ns
+    )
+    assert pcie_transfer(replace(c, pcieGeneration=5), "read", size).duration_ns < fast.duration_ns
+
+
+def test_non_dword_read_window_respects_the_next_request_offset():
+    # The first request carries five bytes. Each subsequent request
+    # starts one byte past a DWORD and can carry at most four bytes.
+    read = pcie_transfer(Scenario(pcieMaxReadBytes=5), "read", 14)
+    assert read.read_requests == read.completion_tlps == 4
+
+
+def test_arbitration_only_charges_busy_outputs():
+    c = dict(
+        topology="switched", forceProtocol=3, numGpus=4, dataSize=256, startupDelay=1, linksPerGpu=4
+    )
+    fan_in = Surrogate(**c, collective="allgather", algorithm="fullmesh")
+    assert fan_in.estimate(switchArbInterval=180).total_ns - fan_in.estimate().total_ns == 80
+    assert fan_in.estimate(numGpus=2) == fan_in.estimate(numGpus=2, switchArbInterval=180)
+    rotated = Surrogate(**c, collective="alltoall")
+    assert rotated.estimate() == rotated.estimate(switchArbInterval=180)
+
+
+def test_pcie_mesh_link_sharing_and_rotation():
+    c = Scenario(numNodes=4, gpusPerNode=8, pcieLanes=8, pcieGeneration=5)
+    dense = pcie_exchange(c, "write", 65536)
+    aligned = pcie_exchange(c, "write", 65536, pattern="aligned")
+    assert dense.rounds == 24 and aligned.rounds == 3
+    assert dense.write_tlps == 32 * 24 * 256
+    assert dense.tlp_hops == dense.write_tlps * 3
+    assert dense.duration_ns == 8 * aligned.duration_ns
+    assert dense.duration_ns < pcie_exchange(c, "write", 65536, trunk_lanes=4).duration_ns
+    with pytest.raises(ValueError):
+        pcie_exchange(Scenario(), "read", 1024, pattern="aligned")
+
+
+def test_pcie_hierarchy_uses_local_and_direct_pcie_stages():
+    c = Scenario(**HIER, dataSize=4 << 20)
+    result = pcie_hierarchy(c, "read")
+    assert [s.domain for s in result.stages] == ["scaleup", "pcie", "pcie", "scaleup"]
+    remote = pcie_exchange(c, "read", c.dataSize // c.ranks, pattern="aligned")
+    assert result.stages[1].duration_ns == result.stages[2].duration_ns == remote.duration_ns
+    assert (
+        pcie_hierarchy(replace(c, interNodeBandwidth=1, interNodeStartup=98765), "read") == result
+    )
+    with pytest.raises(ValueError):
+        pcie_hierarchy(replace(c, dataSize=105), "read")
+
+
+def test_rdma_uses_memory_paths_and_cq_once():
+    model = Surrogate(**RDMA)
+    base = model.estimate(32768)
+    staged = model.estimate(32768, rdmaDataPath="staged")
+    assert staged.total_ns > base.total_ns
+    assert [s.name for s in staged.stages if s.domain == "pcie"] == [
+        "D2H staging",
+        "source DMA",
+        "destination DMA",
+        "H2D staging",
+    ]
+    assert (
+        model.estimate(32768, rdmaGpuPollNs=300, rdmaCqWriteNs=100).total_ns == base.total_ns + 400
+    )
+    assert model.estimate(32768, rdmaPcieReadGbps=10) == base
+    assert model.estimate(32768, interNodeStartup=987654) == base
+
+
+@pytest.mark.parametrize("op", ["signal", "fetch_add", "compare_swap"])
+def test_atomic_word_size(op):
+    model = Surrogate(**RDMA, rdmaOperation=op, rdmaDataPath="staged")
+    assert model.predict(8) == model.predict(8 << 20)
+    assert model.predict(8, rdmaStagingChunkBytes=4) == model.predict(8)
+    with pytest.raises(ValueError, match="atomic word"):
+        model.predict(8, rdmaStagingChunkBytes=4, rdmaStagingBufferBytes=4)
+
+
+def test_staging_slots_and_partial_requests():
+    model = Surrogate(**RDMA, rdmaDataPath="staged", rdmaStagingChunkBytes=32768)
+    assert model.predict(65537) > model.predict(65536)
+    assert model.predict(1 << 20, rdmaStagingBufferBytes=32768) > model.predict(1 << 20)
+    assert model.predict(65536, rdmaOperation="put_signal") > model.predict(65536)
+
+
+def test_staging_pool_is_carried_across_phases():
+    model = Surrogate(
+        algorithm="hierarchical",
+        numNodes=2,
+        gpusPerNode=2,
+        interNodeTopology="host",
+        rdmaDataPath="staged",
+        rdmaSubmission="detailed",
+        pcieModel="tlp",
+        interNodeLatency=10000,
+    )
+    small = model.estimate(4 * 123132)
+    large = model.estimate(4 * 123132, rdmaStagingBufferBytes=1 << 20)
+    assert small.total_ns > large.total_ns
+    assert "wait for staging space" in [s.name for s in small.stages]
+    assert "wait for staging space" not in [s.name for s in large.stages]
+
+
+def test_profile_has_precedence_and_relative_paths(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    cfg = CONFIG / "h200-tree-allreduce.cfg"
+    model = Surrogate(protocolConfig=cfg, bandwidth=20, algorithm="ring", numGpus=8)
+    assert (model.scenario.algorithm, model.scenario.bandwidth) == ("tree", 170)
+    assert model.predict(1 << 20, bandwidth=8, algorithm="ring") == model.predict(1 << 20)
+    (tmp_path / "tiny.profile").write_text("bandwidthGbps = 200\nlatencyNs = 50\n")
+    (tmp_path / "tiny.cfg").write_text(
+        "[stack]\nprofile = tiny.profile\nbandwidthGbps = 400\n[op]\ncollective = p2p\n"
+    )
+    assert Surrogate(protocolConfig=tmp_path / "tiny.cfg").scenario.bandwidth == 400
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"numGpu": 8},
+        {"dataSize": -1},
+        {"dataSize": 1.5},
+        {"numGpus": True},
+        {"numNodes": 0},
+        {"rootRank": 4},
+        {"linkDataRate": -1},
+        {"pcieMps": 17},
+        {"pcieLanes": 3},
+        {"pcieTags": 0},
+        {"pcieModel": "tlp"},
+        {"interNodeTopology": "unsupported"},
+        {"soRoceWireEfficiency": "nan"},
+        {"vcCredits": 0},
+        {"fecK": 20},
+        {"rdmaMtu": 0},
+        {"algorithm": "hierarchical"},
+        {"algorithm": "nvls"},
+        {"collective": "rdma"},
+        {"rdmaSubmission": "detailed"},
+        {"collective": "allgather", "algorithm": "tree"},
+        dict(RDMA, rdmaOperation="compare_swap", rdmaRemoteAddress=17),
+        dict(RDMA, rdmaOperation="put_signal", rdmaSignalAddress=0),
+        dict(RDMA, rdmaOperation="send", rdmaReceivePostDelayNs=1000000),
+        dict(RDMA, rdmaOperation="send_imm", rdmaReceivePostNs=1000000),
+        dict(RDMA, rdmaQueueDepth=1 << 21),
+        dict(RDMA, rdmaQpsPerPeer=65537),
+        dict(HIER, interNodeTopology="ring"),
+        dict(HOSTS, algorithm="tree", rdmaSubmission="detailed"),
+        dict(HOSTS, collective="broadcast", rdmaSubmission="detailed"),
+        dict(HOSTS, topology="switched", algorithm="sharp"),
+        {"numGpus": 1, "collective": "incast"},
+        {"p2pIterations": 1000001},
+        {"protocolConfig": CONFIG / "p2p-roce-lossy.cfg"},
+        {"protocolConfig": "missing.cfg"},
+    ],
+)
+def test_unsupported_inputs_are_not_silently_ignored(invalid):
+    with pytest.raises(ValueError):
+        Surrogate(**invalid).estimate()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"link_lanes": []},
+        {"link_lanes": [16, 6]},
+        {"link_lanes": [16], "switches": 2},
+        {"address": -1},
+        {"switches": -2},
+        {"source_gbps": float("inf")},
+        {"destination_gbps": -1},
+    ],
+)
+def test_invalid_pcie_path(kwargs):
+    with pytest.raises(ValueError):
+        pcie_transfer(Scenario(), "read", 8192, **kwargs)
+
+
+def test_cli(capsys):
+    main(["--algorithm=hierarchical", "--numNodes=2", "--gpusPerNode=4", "--dataSize=102400"])
+    output = json.loads(capsys.readouterr().out)
+    assert output["total_ns"] == sum(stage["duration_ns"] for stage in output["stages"])
+    assert output["total_us"] == output["total_ns"] / 1000
+    main(["--pcieTransfer=read", "--pcieLinkLanes=16,4,16", "--dataSize=1025"])
+    output = json.loads(capsys.readouterr().out)
+    assert output["read_requests"] == 3
+    main(["--pcieExchange=write", "--numNodes=4", "--gpusPerNode=8", "--dataSize=1024"])
+    assert json.loads(capsys.readouterr().out)["rounds"] == 24
+    main(["--pcieHierarchy=read", "--numNodes=2", "--gpusPerNode=4", "--dataSize=8192"])
+    assert json.loads(capsys.readouterr().out)["stages"][1]["domain"] == "pcie"
+    with pytest.raises(SystemExit) as exc:
+        main(["--pcieHost"])
+    assert exc.value.code == 2
+
+
+def test_striped_curve_preserves_barriers_and_excludes_flags_from_payload(tmp_path, capsys):
+    layout = StripedLayout(roundBytes=4096)
+    assert layout.anchors == (512, 1024, 2048, 4096)
+    curve = StripedWrites(layout, (500, 840, 1460, 2330))
+    point = curve.estimate(4096 + 1536)
+    assert point.rounds == 2
+    assert point.write_tlps == 32 * 24 * (22 + 2)
+    assert point.tlp_hops == 3 * point.write_tlps
+    assert point.duration_ns == 2330 + (840 + 1460) // 2
+    assert curve.predict(8192) == 4.66
+    path = tmp_path / "curve.json"
+    path.write_text(json.dumps(curve.as_dict()))
+    main([f"--pcieStriped={path}", "--dataSize=5632"])
+    assert json.loads(capsys.readouterr().out)["total_ns"] == point.duration_ns
+    with pytest.raises(SystemExit):
+        main([f"--pcieStriped={path}", "--dataSize=512", "--pcieLanes=16"])
+    with pytest.raises(ValueError):
+        curve.estimate(1500)
+    with pytest.raises(ValueError):
+        StripedWrites(layout, (1, 2, 3))
+    with pytest.raises(ValueError):
+        StripedWrites.from_dict({"pattern": "striped", "layout": {}, "durations_ns": []})
+    with pytest.raises(ValueError):
+        StripedLayout(roundBytes=1025)
