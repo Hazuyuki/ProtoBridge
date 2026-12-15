@@ -300,6 +300,7 @@ struct PcieFabric::Impl
     struct Port
     {
         uint16_t from{0}, to{0};
+        uint32_t lanes{0};
         uint32_t reverse{0}, nextClass{0};
         std::deque<std::shared_ptr<Frame>> queue;
         std::deque<Control> control;
@@ -336,6 +337,10 @@ struct PcieFabric::Impl
         std::array<std::deque<uint64_t>, 2> transfers;
         std::deque<Response> responses;
         std::deque<std::shared_ptr<Frame>> waiting;
+        // Posted writes can only be blocked by older writes on the same
+        // ingress. Index them across both waiting and output queues so
+        // each arbitration attempt need not scan the entire switch.
+        std::map<uint32_t, std::deque<uint64_t>> postedOrder;
         std::map<uint8_t, ReadState> reads;
         uint64_t readBytes{0};
     };
@@ -389,10 +394,11 @@ struct PcieFabric::Impl
         return events.back();
     }
 
-    Time WireTime(uint32_t bytes) const
+    Time WireTime(uint32_t port, uint32_t bytes) const
     {
         double gt = config.generation == 3 ? 8.0 : (config.generation == 4 ? 16.0 : 32.0);
-        return std::max(TimeStep(1), Seconds(bytes * 8.0 / (gt * config.lanes * 1e9 * 128 / 130)));
+        const double rate = gt * ports[port].lanes * 1e9 * 128 / 130;
+        return std::max(TimeStep(1), Seconds(bytes * 8.0 / rate));
     }
 
     void Record(const char* event,
@@ -583,6 +589,11 @@ struct PcieFabric::Impl
 
     bool Ordered(uint16_t node, const std::shared_ptr<Frame>& candidate) const
     {
+        if (candidate->header.type == PcieTlpType::WRITE)
+        {
+            return candidate->header.relaxed ||
+                   nodes[node].postedOrder.at(candidate->domain).front() == candidate->order;
+        }
         auto blocks = [&candidate](const std::shared_ptr<Frame>& earlier) {
             return earlier->order < candidate->order && earlier->domain == candidate->domain &&
                    !CanPass(candidate->header, earlier->header);
@@ -618,7 +629,7 @@ struct PcieFabric::Impl
             auto control = ports[p].control.front();
             ports[p].control.pop_front();
             ports[p].busy = true;
-            Time service = WireTime(DLLP_WIRE_BYTES);
+            Time service = WireTime(p, DLLP_WIRE_BYTES);
             stats.wireBytes += DLLP_WIRE_BYTES;
             Record(control.ack ? "ack_tx" : "update_fc_tx", p, {}, DLLP_WIRE_BYTES);
             Schedule(service, [this, p] {
@@ -707,6 +718,25 @@ struct PcieFabric::Impl
         stall(blockedOrder, ports[p].orderBlocked, stats.orderingStalls, "ordering_stall");
         if (selected == ports[p].queue.size())
         {
+            // A full egress can consist entirely of writes ordered behind
+            // a stalled trunk. An independent ingress may need this very
+            // egress to return the trunk's credits. Exchange a blocked frame
+            // for an eligible waiting frame, preserving both ingress credits
+            // and order numbers. Re-arbitrate with the usual credit checks.
+            if (blockedOrder && !blockedCredit && !blockedReplay && earliest == Time::Max() &&
+                ports[p].queue.size() == config.queuePackets)
+            {
+                auto at = ports[p].from;
+                for (auto& f : nodes[at].waiting)
+                {
+                    if (Route(at, f->destination) == p && Ordered(at, f))
+                    {
+                        std::swap(f, ports[p].queue.back());
+                        PumpPort(p);
+                        return;
+                    }
+                }
+            }
             if (earliest != Time::Max())
             {
                 if (ports[p].wake.IsPending())
@@ -725,6 +755,21 @@ struct PcieFabric::Impl
         auto f = ports[p].queue[selected];
         ports[p].queue.erase(ports[p].queue.begin() + selected);
         ports[p].queueBlocked = false;
+        if (f->header.type == PcieTlpType::WRITE)
+        {
+            auto& order = nodes[ports[p].from].postedOrder.at(f->domain);
+            if (order.front() == f->order)
+            {
+                order.pop_front();
+            }
+            else
+            {
+                // A relaxed write may have overtaken an older one.
+                auto entry = std::find(order.begin(), order.end(), f->order);
+                NS_ABORT_MSG_IF(!f->header.relaxed || entry == order.end(), "PCIe write order");
+                order.erase(entry);
+            }
+        }
         ReturnCredit(f);
         uint32_t category = CreditClass(f->header.type);
         --ports[p].available[category];
@@ -739,7 +784,7 @@ struct PcieFabric::Impl
         stats.peakReplayBytes = std::max(stats.peakReplayBytes, ports[p].replayBytes);
         ++stats.tlpHops;
         stats.wireBytes += wire;
-        Time service = WireTime(wire);
+        Time service = WireTime(p, wire);
         Record("tx", p, f, wire);
         owner->m_tlpTx(f->packet, ports[p].from, ports[p].to);
         Schedule(service, [this, p] {
@@ -776,6 +821,10 @@ struct PcieFabric::Impl
         {
             f->domain = f->ingress;
             f->order = nextOrder++;
+            if (f->header.type == PcieTlpType::WRITE)
+            {
+                nodes[at].postedOrder[f->domain].push_back(f->order);
+            }
             f->ready = AddTime(Simulator::Now(), nodes[at].forwarding);
             nodes[at].waiting.push_back(std::move(f));
             PumpNode(at);
@@ -939,6 +988,10 @@ struct PcieFabric::Impl
         if (!op->read && op->traffic != PcieTraffic::DOORBELL && nodes[at].read)
         {
             f->ready = AddTime(f->ready, nodes[at].read(bytes));
+        }
+        if (!op->read)
+        {
+            nodes[at].postedOrder[f->domain].push_back(f->order);
         }
         Enqueue(p, f);
         op->next += bytes;
@@ -1150,6 +1203,15 @@ PcieFabric::AddSwitch(const std::string& name)
 void
 PcieFabric::AddLink(uint16_t a, uint16_t b)
 {
+    AddLink(a, b, m->config.lanes);
+}
+
+void
+PcieFabric::AddLink(uint16_t a, uint16_t b, uint32_t lanes)
+{
+    auto linkConfig = m->config;
+    linkConfig.lanes = lanes;
+    linkConfig.Validate();
     NS_ABORT_MSG_IF(m->disposed || a >= m->nodes.size() || b >= m->nodes.size() || a == b ||
                         m->stats.reads || m->stats.writes,
                     "Invalid PCIe link/topology mutation");
@@ -1159,6 +1221,7 @@ PcieFabric::AddLink(uint16_t a, uint16_t b)
     }
     uint32_t index = m->ports.size();
     Impl::Port ab, ba;
+    ab.lanes = ba.lanes = lanes;
     ab.from = a;
     ab.to = b;
     ab.reverse = index + 1;

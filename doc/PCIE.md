@@ -82,6 +82,11 @@ PEX executes actual `ns3::Packet` objects carrying `PcieTlpHeader`:
   RO permits bypass. Same-tag completions retain order; different tags can
   complete independently. The baseline conservatively preserves Non-Posted
   request order within an input stream. DLLPs take priority over TLPs.
+- If a full output queue contains only order-blocked packets, a switch can
+  exchange one of them for an eligible packet waiting on another ingress.
+  This lets the remote sender recover credits on a saturated trunk. The
+  exchange preserves ingress ownership and ordering, and the promoted
+  packet still needs transmit credits and replay space.
 - Each requester has finite tags, outstanding-read bytes, and reserved completion
   payload space. These resources are independent of the RDMA WQE queue, RDMA
   Read/atomic credits, and hop-by-hop receive-buffer credits.
@@ -106,6 +111,9 @@ Its simulation callback indicates endpoint memory visibility.
 
 All PCIe links in the generated host topology use the same link configuration.
 The C++ topology API also supports explicit endpoint/switch connectivity.
+`PcieFabric::AddLink(a, b, lanes)` overrides the width in both directions for
+that link, including control packets. The two-argument call uses the fabric
+default. Links in one fabric share the configured generation.
 
 | Parameter | Default | Meaning |
 |---|---:|---|

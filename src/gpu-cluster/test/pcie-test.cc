@@ -530,6 +530,89 @@ class PcieRdmaAddressTest : public TestCase
     }
 };
 
+class PcieLinkWidthTest : public TestCase
+{
+  public:
+    PcieLinkWidthTest()
+        : TestCase("PCIe per-link width affects both directions without changing the default")
+    {
+    }
+
+    void DoRun() override
+    {
+        PcieConfig c;
+        c.generation = 5;
+        c.lanes = 16;
+        auto fabric = CreateObject<PcieFabric>();
+        fabric->Configure(c);
+        auto a = fabric->AddEndpoint("a"), b = fabric->AddEndpoint("b");
+        auto x = fabric->AddEndpoint("x"), y = fabric->AddEndpoint("y");
+        fabric->AddLink(a, b, 8);
+        fabric->AddLink(x, y);
+        Time ab, ba, xy;
+        fabric->Write(a, b, c.mps, [&] { ab = Simulator::Now(); });
+        fabric->Write(b, a, c.mps, [&] { ba = Simulator::Now(); });
+        fabric->Write(x, y, c.mps, [&] { xy = Simulator::Now(); });
+        Simulator::Run();
+        NS_TEST_ASSERT_MSG_GT(xy, c.linkLatency, "Default path serializes a TLP");
+        NS_TEST_ASSERT_MSG_GT(ab, xy, "Narrower link has greater serialization time");
+        NS_TEST_ASSERT_MSG_EQ(ab, ba, "Same negotiated width in reverse");
+        NS_TEST_ASSERT_MSG_EQ(fabric->GetConfig().lanes, 16, "Default width is preserved");
+        NS_TEST_ASSERT_MSG_EQ(fabric->HasPending(), false, "All control packets drained");
+        fabric->Dispose();
+        Simulator::Destroy();
+    }
+};
+
+class PcieEgressProgressTest : public TestCase
+{
+  public:
+    PcieEgressProgressTest()
+        : TestCase("Opposing posted transfers drain despite local egress ordering barriers")
+    {
+    }
+
+    void DoRun() override
+    {
+        PcieConfig c;
+        c.queuePackets = 1;
+        c.credits[0] = 2;
+        auto fabric = CreateObject<PcieFabric>();
+        fabric->Configure(c);
+        uint16_t sw[2], src[2], dst[2], other[2];
+        for (int i = 0; i < 2; ++i)
+        {
+            sw[i] = fabric->AddSwitch("switch");
+            src[i] = fabric->AddEndpoint("source");
+            dst[i] = fabric->AddEndpoint("destination");
+            other[i] = fabric->AddEndpoint("other");
+            fabric->AddLink(sw[i], src[i]);
+            fabric->AddLink(sw[i], dst[i]);
+            fabric->AddLink(sw[i], other[i]);
+        }
+        fabric->AddLink(sw[0], sw[1], 1);
+        int done = 0;
+        auto count = [&] { ++done; };
+        for (int i = 0; i < 2; ++i)
+        {
+            // Fill both trunk credit pools. Each local write then waits
+            // for an earlier remote write from the same source.
+            fabric->Write(other[i], dst[1 - i], 2 * c.mps, count);
+            Simulator::Schedule(NanoSeconds(16), [&, i] {
+                fabric->Write(src[i], dst[1 - i], c.mps, count);
+                fabric->Write(src[i], dst[i], c.mps, count);
+            });
+        }
+        Simulator::Run();
+        NS_TEST_ASSERT_MSG_GT(fabric->GetStats().orderingStalls, 0, "Ordering was enforced");
+        NS_TEST_ASSERT_MSG_EQ(fabric->GetStats().peakQueuePackets, 1, "Queue remains bounded");
+        NS_TEST_ASSERT_MSG_EQ(done, 6, "All writes reached memory");
+        NS_TEST_ASSERT_MSG_EQ(fabric->HasPending(), false, "No frame or credit is stranded");
+        fabric->Dispose();
+        Simulator::Destroy();
+    }
+};
+
 class PcieHorizonTest : public TestCase
 {
   public:
@@ -574,5 +657,7 @@ class PcieSuite : public TestSuite
         AddTestCase(new PcieLegacySubtickTest, TestCase::Duration::QUICK);
         AddTestCase(new PcieRdmaAddressTest, TestCase::Duration::QUICK);
         AddTestCase(new PcieHorizonTest, TestCase::Duration::QUICK);
+        AddTestCase(new PcieLinkWidthTest, TestCase::Duration::QUICK);
+        AddTestCase(new PcieEgressProgressTest, TestCase::Duration::QUICK);
     }
 } g_pcieSuite;

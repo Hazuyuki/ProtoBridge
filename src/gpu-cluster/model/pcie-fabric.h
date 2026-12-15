@@ -125,6 +125,8 @@ class PcieFabric : public Object
                             MemoryService write = {});
     uint16_t AddSwitch(const std::string& name);
     void AddLink(uint16_t a, uint16_t b);
+    /// Use a negotiated lane count for both directions of this link.
+    void AddLink(uint16_t a, uint16_t b, uint32_t lanes);
     /// Each endpoint owns a 1-TiB address window, assigned during construction.
     uint64_t GetAddress(uint16_t endpoint, uint64_t offset = 0) const;
     uint64_t Read(uint16_t requester,
