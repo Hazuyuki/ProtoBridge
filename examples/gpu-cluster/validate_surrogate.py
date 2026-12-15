@@ -41,6 +41,9 @@ MCCL = dict(protocolModel="ns3::McclProtocolModel", fabricType="MetaXLink")
 CHAIN = "pcie-chain"
 MESH = "pcie-mesh"
 COMPOSED = "pcie-hierarchy"
+FIXED_SIZES = tuple(x << 10 for x in (1, 4, 16, 64, 256, 512)) + tuple(
+    x << 20 for x in (1, 2, 4, 6, 7, 8, 9, 10, 12, 16, 32)
+)
 
 
 def profile_options():
@@ -351,6 +354,108 @@ def composed_cases(seed, samples):
             )
 
 
+def fixed_cases(sizes, *, pcie):
+    """Compare operations and ranks at equal input sizes with fixed links.
+
+    Keep the PCIe compositions separate from single-run packet references.
+    Common synthetic timing inputs are independent of operation and rank count.
+    """
+    launch = 3500
+    local = dict(
+        MCCL,
+        bandwidth=225,
+        latency=135,
+        linksPerGpu=1,
+        numLanes=1,
+        startupDelay=launch,
+        startupLL=launch,
+        startupLL128=launch,
+        startupSIMPLE=launch,
+        forceProtocol=3,
+    )
+    network = dict(
+        interNodeBandwidth=400,
+        interNodeLatency=1000,
+        interNodeStartup=launch,
+        switchVoqDepth=65536,
+    )
+    for size, op in product(sizes, COLLECTIVES):
+        common = dict(local, collective=op, dataSize=size)
+        if not pcie:
+            for g in (4, 8):
+                yield "scaleup", dict(common, numGpus=g, topology="fullmesh", algorithm="fullmesh")
+            for n in (4, 8, 16, 32):
+                yield (
+                    "scaleout",
+                    dict(
+                        network,
+                        numNodes=n,
+                        gpusPerNode=1,
+                        collective=op,
+                        dataSize=size,
+                        interNodeTopology="tor",
+                    ),
+                )
+        for n in (2, 4):
+            multi = dict(
+                common,
+                numNodes=n,
+                gpusPerNode=8,
+                intraNodeTopology="fullmesh",
+                intraNodeAlgorithm="fullmesh",
+                algorithm="hierarchical",
+            )
+            if not pcie:
+                yield (
+                    "hierarchical",
+                    dict(multi, **network, interNodeTopology="host", interNodeFabricType="RoCE"),
+                )
+                continue
+            for direction in ("read", "write"):
+                yield (
+                    COMPOSED,
+                    dict(
+                        multi,
+                        pcieHierarchy=direction,
+                        pcieGeneration=5,
+                        pcieLanes=8,
+                        pcieTrunkLanes=16,
+                        pcieSwitchLatencyNs=20,
+                        pcieMps=256,
+                        pcieMrrs=512,
+                    ),
+                )
+
+
+def pressure_cases(seed, samples):
+    """Deliberately oversample narrow PCIe access links and wide trunks."""
+    rng = random.Random(seed)
+    for _ in range(samples):
+        switches = rng.choice((2, 3, 3, 4, 5))
+        width = rng.choice((3, 4, 5, 6, 7, 8, 10, 12, 14, 16))
+        generation = rng.choice((3, 4, 5))
+        access = rng.choice((2, 4, 4, 4, 8))
+        trunk = rng.choice((16, 32, 32))
+        mrrs = rng.choice((128, 256, 256, 512))
+        mps = rng.choice((128, 256, 512))
+        yield (
+            MESH,
+            dict(
+                switches=switches,
+                ranksPerSwitch=width,
+                operation="read",
+                pattern="aligned",
+                bytes=int(2 ** rng.uniform(12, 15.5)),
+                generation=generation,
+                accessLanes=access,
+                trunkLanes=trunk,
+                switchNs=rng.choice((10, 20, 30, 40, 80)),
+                mps=mps,
+                mrrs=mrrs,
+            ),
+        )
+
+
 def packet_phases(flags):
     """Reference plan for equal shards, independent of the predicted stages."""
     n, g = flags["numNodes"], flags["gpusPerNode"]
@@ -610,12 +715,15 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--suite",
-        choices=("standard", COMPOSED),
+        choices=("standard", COMPOSED, "fixed", "fixed-pcie", "pcie-pressure"),
         default="standard",
-        help="Run individual packet simulations or a sum of barrier-delimited phases",
+        help="Use fixed or randomized inputs. pcie-hierarchy and fixed-pcie sum packet phases",
     )
-    parser.add_argument("--seed", type=int, default=734619)
-    parser.add_argument("--samples", type=int, default=8, help="Log-spaced samples per stratum")
+    parser.add_argument("--seed", type=int, help="Randomized suites only (default 734619)")
+    parser.add_argument("--samples", type=int, help="Random samples per stratum (default 8)")
+    parser.add_argument(
+        "--sizes", type=int, nargs="+", help="Input byte counts for fixed or fixed-pcie"
+    )
     parser.add_argument(
         "--jobs", type=int, default=1, help="Use one worker for wall-time measurements"
     )
@@ -632,17 +740,43 @@ def main(argv=None):
     parser.add_argument("--chain", help="Path to custom-pcie-topology")
     parser.add_argument("--mesh", help="Path to pcie-exchange")
     opts = parser.parse_args(argv)
+    if opts.suite in ("fixed", "fixed-pcie"):
+        if opts.samples is not None or opts.seed is not None:
+            parser.error("Fixed sweeps use --sizes instead of --samples and --seed")
+        opts.sizes = opts.sizes or FIXED_SIZES
+        if len(set(opts.sizes)) != len(opts.sizes) or any(s <= 0 or s % 32 for s in opts.sizes):
+            parser.error(
+                "Use distinct positive multiples of 32 bytes for equal shards at all ranks"
+            )
+        if opts.suite == "fixed-pcie" and max(opts.sizes) > 128 << 20:
+            parser.error("The two-group PCIe AllGather supports up to 128 MiB per rank")
+        opts.samples = len(opts.sizes)
+    else:
+        if opts.sizes is not None:
+            parser.error("--sizes requires --suite fixed or --suite fixed-pcie")
+        if opts.samples is None:
+            opts.samples = 8
+        if opts.seed is None:
+            opts.seed = 734619
     if min(opts.samples, opts.jobs, opts.timeout) <= 0 or not math.isfinite(opts.timeout):
         parser.error("samples, jobs and timeout must be finite and positive")
     if not all(math.isfinite(k) and k >= 0 for k in (opts.mean_limit, opts.tail_limit)):
         parser.error("Error limits must be finite and nonnegative")
-    sim = executable(opts.sim, "build/scratch", "gpu-cluster-sim")
-    chain = (
+    sim = (
         None
-        if opts.suite == COMPOSED
-        else executable(opts.chain, "build/src/gpu-cluster/examples", "custom-pcie-topology")
+        if opts.suite == "pcie-pressure"
+        else executable(opts.sim, "build/scratch", "gpu-cluster-sim")
     )
-    mesh = executable(opts.mesh, "build/src/gpu-cluster/examples", "pcie-exchange")
+    chain = (
+        executable(opts.chain, "build/src/gpu-cluster/examples", "custom-pcie-topology")
+        if opts.suite == "standard"
+        else None
+    )
+    mesh = (
+        None
+        if opts.suite == "fixed"
+        else executable(opts.mesh, "build/src/gpu-cluster/examples", "pcie-exchange")
+    )
     meta = dict(
         revision=revision(),
         suite=opts.suite,
@@ -651,16 +785,20 @@ def main(argv=None):
         jobs=opts.jobs,
         timeout_s=opts.timeout,
         python=sys.version,
-        sim_sha256=digest(sim),
+        sim_sha256=digest(sim) if sim else None,
         chain_sha256=digest(chain) if chain else None,
-        mesh_sha256=digest(mesh),
+        mesh_sha256=digest(mesh) if mesh else None,
         script_sha256=digest(Path(__file__)),
         mean_limit_pct=opts.mean_limit,
         p95_limit_pct=opts.tail_limit,
     )
     opts.output_dir.mkdir(parents=True, exist_ok=True)
-    factory = composed_cases if opts.suite == COMPOSED else cases
-    matrix = list(factory(opts.seed, opts.samples))
+    if opts.sizes is not None:
+        meta["sizes"] = opts.sizes
+        matrix = list(fixed_cases(opts.sizes, pcie=opts.suite == "fixed-pcie"))
+    else:
+        factory = {"standard": cases, COMPOSED: composed_cases, "pcie-pressure": pressure_cases}
+        matrix = list(factory[opts.suite](opts.seed, opts.samples))
     rows = []
     groups = defaultdict(list)
     print(f"Running {len(matrix)} paired simulations with {opts.jobs} worker(s)", flush=True)

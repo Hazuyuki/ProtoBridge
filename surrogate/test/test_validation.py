@@ -55,6 +55,53 @@ def test_validation_matrix_is_reproducible(scripts):
     }
 
 
+@pytest.mark.parametrize("pcie,count", [(False, 32), (True, 16)])
+def test_fixed_sweeps_keep_inputs_constant_across_sizes(scripts, pcie, count):
+    validate, _ = scripts
+    sizes = (1024, 7 << 20, 8 << 20, 9 << 20)
+    runs = list(validate.fixed_cases(sizes, pcie=pcie))
+    assert len(runs) == count * len(sizes)
+    for i, (domain, flags) in enumerate(runs):
+        template = runs[i % count][1]
+        assert flags == dict(template, dataSize=sizes[i // count])
+        assert validate.predict(domain, flags)[0] > 0
+        if pcie:
+            assert domain == validate.COMPOSED
+            assert flags["pcieHierarchy"] in ("read", "write")
+        else:
+            assert domain in ("scaleup", "scaleout", "hierarchical")
+
+
+def test_pressure_cases_use_aligned_reads_on_narrow_access_links(scripts):
+    validate, _ = scripts
+    cases = list(validate.pressure_cases(948622, 64))
+    assert len(cases) == 64
+    assert cases == list(validate.pressure_cases(948622, 64))
+    assert {f["accessLanes"] for _, f in cases} == {2, 4, 8}
+    for domain, flags in cases:
+        assert domain == validate.MESH and flags["operation"] == "read"
+        assert flags["trunkLanes"] > flags["accessLanes"]
+        assert flags["pattern"] == "aligned"
+        assert validate.predict(domain, flags)[0] > 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--suite", "fixed", "--seed", "1"],
+        ["--suite", "fixed", "--sizes", "128", "128"],
+        ["--suite", "fixed-pcie", "--sizes", "17"],
+        ["--suite", "fixed-pcie", "--sizes", str(256 << 20)],
+        ["--suite", "pcie-pressure", "--sizes", "1024"],
+    ],
+)
+def test_incompatible_matrix_arguments(scripts, tmp_path, options):
+    validate, _ = scripts
+    with pytest.raises(SystemExit) as exc:
+        validate.main(["--output-dir", str(tmp_path), *options])
+    assert exc.value.code == 2
+
+
 def test_summary_uses_nearest_rank_and_rejects_missing_rows(scripts):
     validate, _ = scripts
     rows = [
