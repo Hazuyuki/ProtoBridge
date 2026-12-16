@@ -108,6 +108,36 @@ def test_slice_reuses_free_lanes_between_steps(topology):
     assert model.estimate(8 * 10 * chunk).total_ns == expected
 
 
+def test_private_proxy_can_drain_between_fragment_waves():
+    c = Scenario(
+        algorithm="hierarchical",
+        collective="alltoall",
+        numNodes=4,
+        gpusPerNode=4,
+        intraNodeTopology="fullmesh",
+        interNodeTopology="fullmesh",
+        intraNodeAlgorithm="fullmesh",
+        numLanes=4,
+        bandwidth=225,
+        interNodeBandwidth=800,
+        latency=135,
+        interNodeLatency=3500,
+        bulkChunkSize=1 << 20,
+        dataSize=144204963,
+        startupDelay=1,
+        interNodeStartup=1,
+    )
+    # Each source sends nine local fragments and ten toward each remote
+    # proxy. At proxy zero, three of the last host's 30 fragments arrive
+    # on wave five. They drain before wave six, which starts the final
+    # busy interval of 27 fragments on the 800 Gbit/s link.
+    frame = 948717 + 41
+    assert 3 * ns(frame, 800) < ns(frame, 225)
+    remote = estimate(c).stages[-1]
+    assert remote.duration_ns == 1 + 135 + 6 * ns(frame, 225) + 27 * ns(frame, 800) + 3500
+    assert estimate(c).total_ns == 569175
+
+
 def test_slice_reservation_budget(monkeypatch):
     def fail(*args, **kwargs):
         pytest.fail("Unexpected switched slice reservation")

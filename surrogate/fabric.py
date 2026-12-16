@@ -196,6 +196,71 @@ def _rail_overlap(hosts, sources, lanes, pieces):
     return min(lead, short)
 
 
+def _private_proxy(c, local, burst, proxy, head, size):
+    """Finish the last host's fan-in on its private inter-node link.
+
+    Each local source sends to the same proxy once per remote host.
+    Keep the arrival waves on that GPU pair's lanes, grouped across
+    sources. The proxy's own direct transfer is already on the uplink.
+    """
+    lanes, hosts, sources = local.lanes, c.numNodes - 1, c.gpusPerNode - 1
+    pieces = proxy.pieces
+    if (
+        c.detailed
+        or lanes == 1
+        or pieces <= lanes
+        or local.coding
+        or c.soTxWindow
+        or (local.credits and local.credits < pieces * hosts)
+        or burst.stalls
+        or not head
+    ):
+        return None
+
+    # A short lane sends k fragments per host. A long one sends k+1.
+    # Sending to the matching GPU on a remote host resets the endpoint
+    # cursor (one device). Only the first host can therefore use a
+    # different set of long lanes, left over from the local phase.
+    k, tail = divmod(pieces, lanes)
+    short = sources * (lanes - tail)
+    long = sources * tail
+    moved = 0
+    if hosts > 1 and tail:
+        initial = sources * local.train(wire_bytes(c, size, "SIMPLE")).pieces
+        # At proxy zero all other GPUs reach it before their first
+        # direct send. With j destinations after that send, the cursor
+        # for the next host starts at j*tail. Count lanes that switch
+        # from long to short, and the same number from short to long.
+        for j in range(sources):
+            offset = (initial - j * tail) % lanes
+            moved += min(tail, lanes - tail, offset, lanes - offset)
+
+    uplink = proxy.head
+    finish = burst.service + pieces * sources * uplink
+    # Later proxies have fewer changes, down to zero at the last GPU.
+    # At a given wave the remaining service is affine in that count.
+    # Checking both extremes bounds every intermediate proxy.
+    for changed in (0, moved) if moved else (0,):
+        groups = (
+            # Lane count, first and last departures for the final host.
+            (short - changed, (hosts - 1) * k + 1, hosts * k),
+            (long - changed, (hosts - 1) * (k + 1) + 1, hosts * (k + 1)),
+            (changed, (hosts - 1) * k + 2, hosts * k + 1),
+            (changed, (hosts - 1) * (k + 1), hosts * (k + 1) - 1),
+        )
+        # A busy interval ends after its first arrival plus service
+        # for all remaining fragments. Between group boundaries that
+        # expression is linear, so even very long sends take fixed work.
+        for count, first, last in groups:
+            if count:
+                for wave in (first, last):
+                    remaining = sum(
+                        width * max(0, stop - max(start, wave) + 1) for width, start, stop in groups
+                    )
+                    finish = max(finish, local.fixed + wave * head + remaining * uplink)
+    return finish + burst.flight
+
+
 def _dense_proxy(c, size, burst, flat_protocol):
     """Last remote peer in a destination-ordered exchange through proxies."""
     n, g = c.numNodes, c.gpusPerNode
@@ -207,6 +272,11 @@ def _dense_proxy(c, size, burst, flat_protocol):
     frame = ceildiv(wire_bytes(c, size, c.interNodeFabricType), proxy.pieces)
     head = ns(frame + 41, local.gbps)
     injection = head * ceildiv(proxy.pieces, lanes)
+
+    if direct and c.interNodeTopology == "fullmesh" and not flat_protocol:
+        private = _private_proxy(c, local, burst, proxy, head, size)
+        if private is not None:
+            return private
 
     def merged(senders, fanin=1):
         # A switched proxy receives one lane per sender up to the

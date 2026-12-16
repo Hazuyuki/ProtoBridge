@@ -214,6 +214,18 @@ any startup and throughput parameters already present in a loaded profile.
 The schedule validation does not fit an efficiency or startup table by GPU
 or collective.
 
+When both tiers are full meshes, a hierarchical AllToAll can reach a
+remote GPU through a local GPU with the matching ordinal. Its dedicated
+inter-node link can drain between arrivals from the other local GPUs.
+For startup-only transfers with multiple local lanes and a large enough
+credit window, the model groups lanes by how many fragments they send
+to each host. Sending directly to the matching ordinal resets the lane
+cursor, so the first and subsequent destinations can load different
+lanes. At each arrival boundary the model checks when the uplink could
+finish all remaining fragments. It charges the latest such completion
+once. Nonuniform shards and short final fragments can still move it by
+several link ticks.
+
 Detailed RoCE submission models WQE construction, batching, doorbells,
 DMA, network work and completion observation. The exposed CQ tail appears
 after overlapping work. For staged traffic, source buffers become reusable

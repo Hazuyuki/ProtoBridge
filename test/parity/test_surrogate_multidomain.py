@@ -46,6 +46,42 @@ def compare(flags, limit=0.05):
 
 
 @pytest.mark.parametrize(
+    "hosts,gpus,lanes,bulk,size,rate,delay,network,flight,fabric",
+    [
+        (4, 4, 4, 1048576, 144204963, 225, 135, 800, 3500, "RoCE"),
+        (5, 2, 8, 65536, 4980740, 400, 360, 800, 3500, "RoCE"),
+        (6, 2, 12, 32768, 9718086, 100, 510, 400, 3500, "ETH"),
+        (4, 4, 12, 65536, 15379600, 160, 510, 1600, 950, "ETH"),
+        (8, 4, 3, 8192, 2426359, 160, 135, 400, 250, "RoCE"),
+    ],
+)
+def test_private_proxy_waves(hosts, gpus, lanes, bulk, size, rate, delay, network, flight, fabric):
+    compare(
+        dict(
+            algorithm="hierarchical",
+            collective="alltoall",
+            numNodes=hosts,
+            gpusPerNode=gpus,
+            numLanes=lanes,
+            bulkChunkSize=bulk,
+            dataSize=size,
+            bandwidth=rate,
+            latency=delay,
+            interNodeBandwidth=network,
+            interNodeLatency=flight,
+            interNodeFabricType=fabric,
+            intraNodeAlgorithm="fullmesh",
+            intraNodeTopology="fullmesh",
+            interNodeTopology="fullmesh",
+            startupDelay=1,
+            interNodeStartup=1,
+            switchVoqDepth=65536,
+        ),
+        limit=0.01,
+    )
+
+
+@pytest.mark.parametrize(
     "topology,ranks,lanes,size,bulk,rate,latency,delay,element,compute",
     [
         ("fullmesh", 8, 4, 9455199, 131072, 225, 510, 100, 1, 0),
