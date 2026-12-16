@@ -124,6 +124,13 @@ before simulation. Other inputs stay unchanged. The summary records the
 excluded seeds and redraw count. Very small intervals can run out of
 distinct sizes. In that case reduce the sample count or exclude fewer seeds.
 
+For a separate set of PCIe chain forwarding delays, pass e.g.
+`--chain-delays-ns 15 40 100 170`. This replaces `10 20 85 230` ns,
+preserving the sample count, byte intervals, widths and other domains.
+The seed exclusions use the same four delays as the current run. To
+compare against a saved matrix that used other options or exclusions,
+also compare the actual flag sets in the two `points.csv` files.
+
 Use `--suite fixed` for fixed local and inter-host links. Use
 `--suite fixed-collective` for GPU and PCIe transfers and `fixed-pcie`
 for the same schedules split at barriers. The following command selects

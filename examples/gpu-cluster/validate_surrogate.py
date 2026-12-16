@@ -39,6 +39,7 @@ OPERATIONS = (
 )
 MCCL = dict(protocolModel="ns3::McclProtocolModel", fabricType="MetaXLink")
 CHAIN = "pcie-chain"
+CHAIN_DELAYS_NS = (10, 20, 85, 230)
 MESH = "pcie-mesh"
 COMPOSED = "pcie-hierarchy"
 INTEGRATED = "pcie-collective"
@@ -65,12 +66,12 @@ def profile_options():
         yield dict(shape, protocolConfig=str(path.relative_to(ROOT)))
 
 
-def cases(seed, samples, *, exclude_seeds=()):
+def cases(seed, samples, *, exclude_seeds=(), chain_delays_ns=CHAIN_DELAYS_NS):
     """One random size inside each log interval for every workload stratum."""
     rng = random.Random(seed)
     if not exclude_seeds:
         for index in range(samples):
-            yield from stratum(rng, index, samples)
+            yield from stratum(rng, index, samples, chain_delays_ns)
         return
 
     def key(case):
@@ -81,14 +82,18 @@ def cases(seed, samples, *, exclude_seeds=()):
     # few byte intervals. Redraw only those entries, keeping the operation
     # and interval fixed. The main RNG stream and all other inputs stay
     # unchanged. This step never sees packet times or predictions.
-    seen = {key(case) for prior in exclude_seeds for case in cases(prior, samples)}
+    seen = {
+        key(case)
+        for prior in exclude_seeds
+        for case in cases(prior, samples, chain_delays_ns=chain_delays_ns)
+    }
     redraw = random.Random(f"redraw-{seed}")
     for index in range(samples):
-        batch = list(stratum(rng, index, samples))
+        batch = list(stratum(rng, index, samples, chain_delays_ns))
         pending = range(len(batch))
         for attempt in range(128):
             if attempt:
-                replacement = list(stratum(redraw, index, samples))
+                replacement = list(stratum(redraw, index, samples, chain_delays_ns))
                 for pos in pending:
                     batch[pos] = replacement[pos]
             collisions = []
@@ -109,7 +114,7 @@ def cases(seed, samples, *, exclude_seeds=()):
         yield from batch
 
 
-def stratum(rng, i, samples):
+def stratum(rng, i, samples, chain_delays_ns=CHAIN_DELAYS_NS):
     pick = rng.choice
 
     def size(low=10, high=26, align=1):
@@ -313,7 +318,7 @@ def stratum(rng, i, samples):
 
     for row in profile_options():
         yield "profiles", dict(row, dataSize=size(11, 23, 8))
-    for delay in (10, 20, 85, 230):
+    for delay in chain_delays_ns:
         yield CHAIN, dict(bytes=size(3, 21), switchNs=delay)
         for gen in (3, 4, 5):
             widths = (1, 2, 4, 8, 16, 32)
@@ -941,7 +946,14 @@ def main(argv=None):
         "--exclude-seeds",
         type=int,
         nargs="+",
-        help="Exclude standard draws from these seeds with the same sample count",
+        help="Exclude standard draws from these seeds with the same sample count and delays",
+    )
+    parser.add_argument(
+        "--chain-delays-ns",
+        type=int,
+        nargs=len(CHAIN_DELAYS_NS),
+        metavar="NS",
+        help="Four distinct PCIe chain switch delays in the standard suite (default 10 20 85 230)",
     )
     parser.add_argument("--samples", type=int, help="Random samples per stratum (default 8)")
     parser.add_argument(
@@ -965,6 +977,13 @@ def main(argv=None):
     opts = parser.parse_args(argv)
     if opts.exclude_seeds and opts.suite != "standard":
         parser.error("--exclude-seeds requires the standard suite")
+    if opts.chain_delays_ns is not None:
+        if opts.suite != "standard":
+            parser.error("--chain-delays-ns requires the standard suite")
+        if len(set(opts.chain_delays_ns)) != len(CHAIN_DELAYS_NS) or not all(
+            0 <= d <= 1_000_000_000 for d in opts.chain_delays_ns
+        ):
+            parser.error("Use four distinct PCIe switch delays between 0 and 1000000000 ns")
     integrated = opts.suite in (INTEGRATED, "fixed-collective")
     if opts.suite in ("fixed", "fixed-pcie", "fixed-collective"):
         if opts.samples is not None or opts.seed is not None:
@@ -1020,15 +1039,20 @@ def main(argv=None):
         p95_limit_pct=opts.tail_limit,
     )
     opts.output_dir.mkdir(parents=True, exist_ok=True)
-    if opts.exclude_seeds:
-        meta["exclude_seeds"] = opts.exclude_seeds
-        cases_iter = cases(opts.seed, opts.samples, exclude_seeds=opts.exclude_seeds)
+    if opts.suite == "standard":
+        if opts.chain_delays_ns is not None:
+            meta["chain_delays_ns"] = opts.chain_delays_ns
+        if opts.exclude_seeds:
+            meta["exclude_seeds"] = opts.exclude_seeds
+        delays = opts.chain_delays_ns or CHAIN_DELAYS_NS
+        cases_iter = cases(
+            opts.seed, opts.samples, exclude_seeds=opts.exclude_seeds, chain_delays_ns=delays
+        )
     elif opts.sizes is not None:
         meta["sizes"] = opts.sizes
         cases_iter = fixed_cases(opts.sizes, pcie=opts.suite != "fixed")
     else:
         factory = {
-            "standard": cases,
             COMPOSED: composed_cases,
             INTEGRATED: composed_cases,
             "pcie-pressure": pressure_cases,
@@ -1038,9 +1062,8 @@ def main(argv=None):
         cases_iter = factory[opts.suite](opts.seed, opts.samples)
     matrix = list(integrated_cases(cases_iter) if integrated else cases_iter)
     if opts.exclude_seeds:
-        meta["redrawn_inputs"] = sum(
-            a != b for a, b in zip(matrix, cases(opts.seed, opts.samples), strict=True)
-        )
+        original = cases(opts.seed, opts.samples, chain_delays_ns=delays)
+        meta["redrawn_inputs"] = sum(a != b for a, b in zip(matrix, original, strict=True))
     rows = []
     groups = defaultdict(list)
     print(f"Running {len(matrix)} paired simulations with {opts.jobs} worker(s)", flush=True)

@@ -24,7 +24,7 @@ def scripts(monkeypatch):
 def test_redraw_keeps_unrelated_inputs_and_size_intervals(scripts, monkeypatch):
     validate, _ = scripts
 
-    def pairs(rng, i, samples):
+    def pairs(rng, i, samples, chain_delays_ns):
         # A small domain makes a collision likely even with different seeds.
         yield "small", dict(index=i, size=rng.randrange(4))
         yield "large", dict(index=i, size=rng.randrange(1 << 30))
@@ -47,6 +47,25 @@ def test_redraw_rejects_exhausted_intervals(scripts, monkeypatch):
     monkeypatch.setattr(validate, "stratum", lambda *args: [("fixed", {"size": 1})])
     with pytest.raises(ValueError, match="No disjoint input"):
         list(validate.cases(2, 1, exclude_seeds=[1]))
+
+
+def test_chain_delays_preserve_draws_and_size_intervals(scripts):
+    validate, _ = scripts
+    delays = (15, 40, 100, 170)
+    remap = dict(zip(validate.CHAIN_DELAYS_NS, delays, strict=True))
+    # Replacing the delay grid changes neither the other domains nor the
+    # byte counts and link widths, even when a sample has to be redrawn.
+    for excluded in ((), (13, 21)):
+        original = validate.cases(69, 4, exclude_seeds=excluded)
+        modified = validate.cases(69, 4, exclude_seeds=excluded, chain_delays_ns=delays)
+        changed = 0
+        for (domain, before), (other, after) in zip(original, modified, strict=True):
+            assert domain == other
+            if domain == validate.CHAIN:
+                before = dict(before, switchNs=remap[before["switchNs"]])
+                changed += 1
+            assert before == after
+        assert changed == 4 * 4 * 4
 
 
 def test_validation_matrix_is_reproducible(scripts):
@@ -190,6 +209,10 @@ def test_staging_sweep_changes_only_queue_and_credit_windows(scripts):
     [
         ["--suite", "fixed", "--seed", "1"],
         ["--suite", "pcie-pressure", "--exclude-seeds", "1"],
+        ["--suite", "rdma-ring", "--chain-delays-ns", "1", "2", "3", "4"],
+        ["--chain-delays-ns", "10", "20", "10", "40"],
+        ["--chain-delays-ns", "-1", "2", "3", "4"],
+        ["--chain-delays-ns", "10", "20", "30", "1000000001"],
         ["--suite", "fixed", "--sizes", "128", "128"],
         ["--suite", "fixed-pcie", "--sizes", "17"],
         ["--suite", "fixed-pcie", "--sizes", str(256 << 20)],
