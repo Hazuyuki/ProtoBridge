@@ -20,6 +20,7 @@ Choose a reading path for the task:
 | [RDMA and IBGDA](RDMA.md) | Submission/memory events, operation and completion semantics, parameters/results and C++ integration. |
 | [PCIe](PCIE.md) | Local TLP topology, execution, credits/tags/queues, API, traces and scope. |
 | [Surrogate](SURROGATE.md) | CLI and Python API for scale-up, scale-out, hierarchical, RDMA and PCIe models, plus the original wire-rate theory. |
+| [Surrogate 中文技术说明](SURROGATE.zh-CN.md) | 调度原理、16 rank AllToAll 手算示例、PCIe 读写对照、误差边界与离线复现。 |
 | [Calibration and validation](CALIBRATION.md) | Dataset provenance, fitted values, recorded metrics, limits and reproduction commands. |
 
 The [example catalog](../examples/gpu-cluster/README.md) lists configurations

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1104" height="218" viewBox="0 0 1104 218"
+     role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif">
+  <title id="title">三块数据通过两条链路的流水线</title>
+  <desc id="desc">A 依次在第 0 到 2、2 到 4、4 到 6 微秒发送三块数据。B 在第 2 到 5、5 到 8、8 到 11 微秒转发它们。两条链路重叠工作 4 微秒。</desc>
+  <rect width="1104" height="218" rx="14" fill="#f1f6f9"/>
+  <g font-size="20" fill="#355368">
+    <text x="28" y="40">时间 (µs)</text>
+    <g text-anchor="middle" font-family="Arial,'Liberation Sans',sans-serif" font-size="22">
+      <text x="146" y="40">0</text>
+      <text x="306" y="40">2</text>
+      <text x="466" y="40">4</text>
+      <text x="546" y="40">5</text>
+      <text x="626" y="40">6</text>
+      <text x="786" y="40">8</text>
+      <text x="1026" y="40" font-weight="bold" fill="#0b3750">11</text>
+    </g>
+  </g>
+  <path d="M146 53H1026 M146 53V193 M306 53V193 M466 53V193 M546 53V193 M626 53V193 M786 53V193 M1026 53V193"
+        stroke="#b4c7d4" stroke-width="2" fill="none"/>
+  <g font-size="23" fill="#12374c" font-weight="bold">
+    <text x="30" y="105">链路 A</text>
+    <text x="30" y="174">链路 B</text>
+  </g>
+  <g fill="#126d74">
+    <rect x="146" y="70" width="159" height="52" rx="6"/>
+    <rect x="307" y="70" width="158" height="52" rx="6"/>
+    <rect x="467" y="70" width="159" height="52" rx="6"/>
+  </g>
+  <g fill="#214e77">
+    <rect x="306" y="139" width="239" height="52" rx="6"/>
+    <rect x="547" y="139" width="238" height="52" rx="6"/>
+    <rect x="787" y="139" width="239" height="52" rx="6"/>
+  </g>
+  <g font-size="21" text-anchor="middle" fill="#fff" font-weight="bold">
+    <text x="226" y="104">块 1</text>
+    <text x="386" y="104">块 2</text>
+    <text x="546" y="104">块 3</text>
+    <text x="426" y="173">块 1</text>
+    <text x="666" y="173">块 2</text>
+    <text x="906" y="173">块 3</text>
+  </g>
+</svg>

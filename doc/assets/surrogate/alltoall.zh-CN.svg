@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1104" height="264" viewBox="0 0 1104 264"
+     role="img" aria-labelledby="title desc" text-anchor="middle" fill="#14364d"
+     font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif">
+  <title id="title">分层 AllToAll 的单 rank 分片和两机之间的单向负载</title>
+  <desc id="desc">每个 rank 自留 1 份，发给组内 7 份，发往另一主机 8 份，每份 512 KiB。主机 A 的 8 张卡分别向主机 B 的 8 张卡发送，单方向有 64 份共 32 MiB 通过共享干线。反向传输和交换机省略。</desc>
+  <rect width="1104" height="264" rx="14" fill="#f4f8fa"/>
+  <g font-weight="bold" font-size="21">
+    <text x="90" y="50">单 rank 输入</text>
+    <rect x="184" y="17" width="52" height="50" rx="6" fill="#d6e0e7"/>
+    <rect x="240" y="17" width="388" height="50" rx="6" fill="#126d74"/>
+    <rect x="632" y="17" width="444" height="50" rx="6" fill="#214e77"/>
+    <text x="210" y="50" font-size="19">自留</text>
+    <text x="434" y="50" fill="#fff">组内 7 份 · 3.5 MiB</text>
+    <text x="854" y="50" fill="#fff">跨组 8 份 · 4 MiB</text>
+  </g>
+  <g transform="translate(24 88)">
+    <rect width="304" height="157" rx="12" fill="#e4eef5"/>
+    <text x="152" y="37" font-size="23" font-weight="bold">主机 A · 8 个 rank</text>
+    <g fill="#ffffff">
+      <rect x="22" y="53" width="59" height="36" rx="7"/>
+      <rect x="89" y="53" width="59" height="36" rx="7"/>
+      <rect x="156" y="53" width="59" height="36" rx="7"/>
+      <rect x="223" y="53" width="59" height="36" rx="7"/>
+      <rect x="22" y="99" width="59" height="36" rx="7"/>
+      <rect x="89" y="99" width="59" height="36" rx="7"/>
+      <rect x="156" y="99" width="59" height="36" rx="7"/>
+      <rect x="223" y="99" width="59" height="36" rx="7"/>
+    </g>
+    <g font-size="22" font-weight="bold" font-family="Arial,'Liberation Sans',sans-serif">
+      <text x="51" y="79">0</text>
+      <text x="118" y="79">1</text>
+      <text x="185" y="79">2</text>
+      <text x="252" y="79">3</text>
+      <text x="51" y="125">4</text>
+      <text x="118" y="125">5</text>
+      <text x="185" y="125">6</text>
+      <text x="252" y="125">7</text>
+    </g>
+  </g>
+  <g transform="translate(776 88)">
+    <rect width="304" height="157" rx="12" fill="#e4eef5"/>
+    <text x="152" y="37" font-size="23" font-weight="bold">主机 B · 8 个 rank</text>
+    <g fill="#ffffff">
+      <rect x="22" y="53" width="59" height="36" rx="7"/>
+      <rect x="89" y="53" width="59" height="36" rx="7"/>
+      <rect x="156" y="53" width="59" height="36" rx="7"/>
+      <rect x="223" y="53" width="59" height="36" rx="7"/>
+      <rect x="22" y="99" width="59" height="36" rx="7"/>
+      <rect x="89" y="99" width="59" height="36" rx="7"/>
+      <rect x="156" y="99" width="59" height="36" rx="7"/>
+      <rect x="223" y="99" width="59" height="36" rx="7"/>
+    </g>
+    <g font-size="22" font-weight="bold" font-family="Arial,'Liberation Sans',sans-serif">
+      <text x="51" y="79">8</text>
+      <text x="118" y="79">9</text>
+      <text x="185" y="79">10</text>
+      <text x="252" y="79">11</text>
+      <text x="51" y="125">12</text>
+      <text x="118" y="125">13</text>
+      <text x="185" y="125">14</text>
+      <text x="252" y="125">15</text>
+    </g>
+  </g>
+  <text x="552" y="122" font-size="22" font-weight="bold">共享干线 · 400 Gbit/s</text>
+  <path d="M358 153H718" stroke="#214e77" stroke-width="7"/>
+  <path d="M713 138L746 153L713 168Z" fill="#214e77"/>
+  <text x="552" y="195" font-size="24" font-weight="bold" fill="#214e77">8 × 8 × 512 KiB = 32 MiB</text>
+  <text x="552" y="228" font-size="19" fill="#4c6577">仅画出从 A 到 B 的有效载荷</text>
+</svg>
