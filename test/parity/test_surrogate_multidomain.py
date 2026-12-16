@@ -46,6 +46,44 @@ def compare(flags, limit=0.05):
 
 
 @pytest.mark.parametrize(
+    "topology,ranks,lanes,size,bulk,rate,latency,delay,element,compute",
+    [
+        ("fullmesh", 8, 4, 9455199, 131072, 225, 510, 100, 1, 0),
+        ("fullmesh", 2, 8, 655237, 16384, 225, 135, 100, 4, 0),
+        ("ring", 8, 4, 8 * 10 * 131072, 131072, 225, 135, 200, 1, 0),
+        ("ring", 4, 4, 4194313, 131072, 400, 360, 200, 2, 0),
+        ("switched", 4, 2, 1572618, 65536, 160, 510, 200, 4, 0),
+        ("switched", 16, 1, 774668, 16384, 800, 135, 200, 4, 200),
+    ],
+)
+def test_slice_lane_reuse(
+    topology, ranks, lanes, size, bulk, rate, latency, delay, element, compute
+):
+    compare(
+        dict(
+            topology=topology,
+            numGpus=ranks,
+            algorithm="ring",
+            collective="allreduce",
+            ringProgress="slice",
+            forceProtocol=3,
+            startupDelay=1,
+            linksPerGpu=lanes if topology == "switched" else 1,
+            numLanes=1 if topology == "switched" else lanes,
+            dataSize=size,
+            bulkChunkSize=bulk,
+            bandwidth=rate,
+            latency=latency,
+            switchCutThroughDelay=delay,
+            switchVoqDepth=65536,
+            ringElementBytes=element,
+            perStepSwOverhead=compute,
+        ),
+        limit=0.01,
+    )
+
+
+@pytest.mark.parametrize(
     "flags",
     [
         dict(SCALEUP, algorithm="ring", dataSize=4096),

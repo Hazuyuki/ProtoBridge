@@ -84,6 +84,49 @@ def test_direct_and_switched_packet_ledger():
     )
 
 
+@pytest.mark.parametrize("topology", ["ring", "fullmesh"])
+def test_slice_reuses_free_lanes_between_steps(topology):
+    chunk = 128 << 10
+    model = Surrogate(
+        topology=topology,
+        numGpus=8,
+        algorithm="ring",
+        collective="allreduce",
+        ringProgress="slice",
+        forceProtocol=3,
+        numLanes=4,
+        bandwidth=225,
+        latency=135,
+        bulkChunkSize=chunk,
+        startupDelay=1,
+    )
+    # Each slice uses five fragments. Over 14 steps, four lanes can
+    # carry 140 fragments in 35 waves. Two hop delays remain exposed.
+    # The first transmission is issued after the startup delay.
+    expected = 1 + 35 * ns(chunk + 41, 225) + 2 * 135
+    assert model.estimate(8 * 10 * chunk).total_ns == expected
+
+
+def test_slice_reservation_budget(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("Unexpected switched slice reservation")
+
+    monkeypatch.setattr("surrogate.pipelines.switched_slices", fail)
+    model = Surrogate(
+        topology="switched",
+        numGpus=8,
+        algorithm="ring",
+        collective="allreduce",
+        ringProgress="slice",
+        forceProtocol=3,
+        linksPerGpu=4,
+        bulkChunkSize=16384,
+    )
+    assert model.predict(128) > 0  # Empty second slice
+    assert model.predict(8 << 20, vcCredits=8) > 0
+    assert model.predict(8 << 20, bulkChunkSize=64) > 0
+
+
 def test_credit_window_and_parallel_lanes():
     model = Surrogate(topology="switched", collective="p2p", bulkChunkSize=4096, forceProtocol=3)
     size = 16 << 20

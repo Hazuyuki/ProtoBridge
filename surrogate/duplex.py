@@ -219,7 +219,15 @@ class LaneSwitch:
         self.receive[dst] = (first + width) % self.path.lanes
 
 
-def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=None, extra=0):
+def switched_slices(path, interval, first, second, steps, wait):
+    """Advance one representative sender, respecting FIFO issue order."""
+    times = _permutations(path, interval, 1, first, 2 * steps, wait, second=second)
+    return max(times[-2:])
+
+
+def _permutations(
+    path, interval, channels, high, steps=1, compute=0, *, low=None, extra=0, second=None
+):
     """Bounded lane reservations for symmetric rings and rotating exchanges.
 
     A return credit uses an independent transmit cursor, then shares the
@@ -233,7 +241,9 @@ def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=Non
     events = []
     order = count()
     left = {}
-    times = [0] * steps
+    # A zero-duration slice can arrive at time zero.
+    times = [-1 if second is not None else 0] * steps
+    pending = 2
 
     def send(now, src, dst, width, service, key):
         ingress, forward = service
@@ -254,6 +264,8 @@ def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=Non
     if ranks == 1:
         for _ in range(channels):
             issue(0, 0, 0, 0, high)
+        if second is not None:
+            issue(0, 1, 0, 0, second)
     else:
         # AlltoAllInjector uses the triangular NCCL peer schedule,
         # skipping the unused slots above a non-power-of-two rank count.
@@ -272,7 +284,8 @@ def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=Non
     while events:
         now, _, _, src, dst, width, service, key = heappop(events)
         if not width:
-            issue(now, key, src, dst, high)
+            stripe = second if second is not None and key % 2 else high
+            issue(now, key, src, dst, stripe)
         elif service is not None:
             for start, arrival, group in switch.egress(now, dst, width, service):
                 if key is not None:
@@ -287,7 +300,19 @@ def _permutations(path, interval, channels, high, steps=1, compute=0, *, low=Non
                 del left[key]
                 step = key[0]
                 times[step] = now
-                if step + 1 < steps:
+                if second is not None:
+                    # Slice j can forward as soon as its predecessor (j-2)
+                    # arrives, provided the previous issue is ready. Identical
+                    # ranks have then also consumed the FIFO slot at j-4.
+                    # Compute adds a whole-chunk barrier before either slice.
+                    while pending < steps and times[pending - 2] >= 0:
+                        if compute and times[(pending - 2) ^ 1] < 0:
+                            break
+                        heappush(
+                            events, (now + compute, now, next(order), src, dst, 0, None, pending)
+                        )
+                        pending += 1
+                elif step + 1 < steps:
                     # NcclRingAllReduce schedules the next step after
                     # processing all credits at this instant.
                     heappush(events, (now + compute, now, next(order), src, dst, 0, None, step + 1))

@@ -96,6 +96,15 @@ exposed stalls. The model shares a port across transfers that use it.
 Ring slices, tree dependencies, multi-channel crossings and staging buffers
 can serialize work that the raw link rates alone would allow to overlap.
 
+For a single-node SIMPLE ring with `ringProgress=slice`, the model
+tracks when each of the two slices can move to the next rank. A partial
+stripe leaves some lanes free for the next send. On a switch, returning
+credits also move the output cursor. Per-step compute waits for both
+slices. This calculation uses one representative rank, so unequal
+shards at the end of a loop can still change completion time. It falls
+back to a train estimate for more than 1024 waves per loop or 256 lanes,
+link coding, or a credit window smaller than the two slices together.
+
 On a switched NCCL ring, the channels share transmit ports and the spray
 cursor. A partial stripe can shift the next assignment. Where necessary,
 the model schedules at most 1024 groups of stripes at a representative

@@ -4,8 +4,9 @@
 from heapq import heappop, heappush
 from itertools import count
 
-from .duplex import tree_duplex
+from .duplex import stripe_for, switched_slices, tree_duplex
 from .fabric import ceildiv, local_path, ns, remote_path, wire_bytes
+from .multiring import RingPorts
 from .schedule import Stage, ring_overhead, startup
 
 
@@ -35,6 +36,36 @@ def _rooted(c, protocol):
     return fill + round((c.dataSize - chunk) * service / chunk)
 
 
+def _slice_lanes(c, path, steps, first, second, a, b, compute):
+    """Retain the transmit cursor across slices and successive ring steps."""
+    lanes = path.lanes
+    if (
+        not 1 <= lanes <= 256
+        or path.coding
+        or not second
+        or (path.hops == 1 and a.pieces % lanes == 0 and b.pieces % lanes == 0)
+        or (path.credits and a.pieces + b.pieces > path.credits)
+        or steps * (ceildiv(a.pieces, lanes) + ceildiv(b.pieces, lanes)) > 1024
+    ):
+        return None
+    if path.hops == 2:
+        first_stripe = stripe_for(path, wire_bytes(c, first, "SIMPLE"), first)
+        second_stripe = stripe_for(path, wire_bytes(c, second, "SIMPLE"), second)
+        return switched_slices(
+            path, c.switchArbInterval, first_stripe, second_stripe, steps, compute
+        )
+    # Each rank is at the same position. A partially filled stripe
+    # can leave lanes free for the next send before the others drain.
+    ports = RingPorts(path, 1, 1, a, b)
+    issued = left = right = 0
+    for step in range(steps):
+        issued = max(left, right) + compute if step and compute else max(issued, left)
+        left = ports.issue(issued, 0, 0, a) + a.duration
+        issued = max(issued, right)
+        right = ports.issue(issued, 0, 0, b) + b.duration
+    return max(left, right)
+
+
 def _slices(c):
     """Two slices per chunk, four SIMPLE send slots, a barrier between loops."""
     if c.numNodes > 1:
@@ -51,6 +82,10 @@ def _slices(c):
         first = min(segment, max(alignment, 2 * step // element // 32 * element))
         a = path.train(wire_bytes(c, first, "SIMPLE"))
         b = path.train(wire_bytes(c, segment - first, "SIMPLE"))
+        compute = ring_overhead(c, segment)
+        duration = _slice_lanes(c, path, steps, first, segment - first, a, b, compute)
+        if duration is not None:
+            return duration
         # Bulk sends share a spray cursor. Two partial last stripes can
         # occupy one round, e.g. 3 + 3 fragments on 2 lanes take 3 rounds.
         lanes = path.lanes
@@ -63,7 +98,6 @@ def _slices(c):
         # next send. Other rings have a separate reverse-direction port.
         if c.ranks == 2 and path.hops == 1:
             ready += max(0, a.pieces + b.pieces - 1) * ns(41, path.gbps)
-        compute = ring_overhead(c, segment)
         if compute:
             return steps * ready + (steps - 1) * compute
         # Issue in FIFO order. The next first slice depends on the previous
