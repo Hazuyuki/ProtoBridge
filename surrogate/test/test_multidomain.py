@@ -747,6 +747,7 @@ def test_unsupported_inputs_are_not_silently_ignored(invalid):
         {"address": -1},
         {"switches": -2},
         {"source_gbps": float("inf")},
+        {"destination_gbps": True},
         {"destination_gbps": -1},
         {"ingress_ports": 0},
         {"ingress_ports": True},
@@ -756,6 +757,22 @@ def test_unsupported_inputs_are_not_silently_ignored(invalid):
 def test_invalid_pcie_path(kwargs):
     with pytest.raises(ValueError):
         pcie_transfer(Scenario(), "read", 8192, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("operation", "field"), [("read", "source_gbps"), ("write", "destination_gbps")]
+)
+@pytest.mark.parametrize("rates", [(128.0, 128), (128, 128.0)])
+def test_pcie_memory_rate_is_independent_of_cache_order(operation, field, rates):
+    from surrogate.pcie import _ledger
+
+    _ledger.cache_clear()
+    c = Scenario()
+    base = pcie_transfer(c, operation, 24).duration_ns
+    for rate in rates:
+        duration = pcie_transfer(c, operation, 24, **{field: rate}).duration_ns
+        assert duration == base + ns(24, 128)
+    assert pcie_transfer(c, operation, 24, **{field: 127.9}).duration_ns == base + 2
 
 
 def test_cli(capsys):

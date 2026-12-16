@@ -86,6 +86,22 @@ def _window(total, count, capacity, turnaround):
     )
 
 
+def _memory_rate(value):
+    # int and float compare equal as _ledger cache keys. Canonicalize
+    # whole rates before lookup so a half-ns tie cannot depend on call order.
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError("Memory service rates must be finite and nonnegative")
+    if type(value) is int:
+        return value
+    value = float(value)
+    return int(value) if value.is_integer() else value
+
+
 def pcie_transfer(
     c,
     operation,
@@ -116,11 +132,8 @@ def pcie_transfer(
     address, size = int(address), int(size)
     if address + size > (1 << 64) - 1:
         raise ValueError("PCIe address range overflows")
-    if any(
-        not isinstance(v, Real) or not math.isfinite(v) or v < 0
-        for v in (source_gbps, destination_gbps)
-    ):
-        raise ValueError("Memory service rates must be finite and nonnegative")
+    source_gbps = _memory_rate(source_gbps)
+    destination_gbps = _memory_rate(destination_gbps)
     if switches is not None and (type(switches) is not int or switches < 0):
         raise ValueError("switches must be a nonnegative integer")
     if host and switches is not None:
