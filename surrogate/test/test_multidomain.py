@@ -775,6 +775,23 @@ def test_cli(capsys):
     assert exc.value.code == 2
 
 
+def test_whole_dma_rates_agree_across_input_formats(monkeypatch, capsys):
+    # 72 B / 384 Gbps takes 1.5 ns before rounding.
+    request = dict(RDMA, pcieModel="bandwidth", dataSize=72, rdmaPcieReadGbps=384)
+    expected = Surrogate(**request).estimate().total_ns
+    for value in (384.0, "384", "3.84e2"):
+        assert Surrogate(**dict(request, rdmaPcieReadGbps=value)).estimate().total_ns == expected
+    assert Scenario(rdmaPcieReadGbps=384.5).rdmaPcieReadGbps == 384.5
+    profile = Surrogate(protocolConfig=CONFIG / "ibgda-p2p.cfg", **HOSTS)
+    rate = profile.scenario.rdmaPcieReadGbps
+    assert ns(2384, rate) == ns(2384, 256)
+    main([f"--{name}={value}" for name, value in request.items()])
+    assert json.loads(capsys.readouterr().out)["total_ns"] == expected
+    monkeypatch.setattr("sys.stdin", StringIO(json.dumps(request) + "\n"))
+    main(["--batch", "-"])
+    assert json.loads(capsys.readouterr().out)["total_ns"] == expected
+
+
 @pytest.mark.parametrize("stdin", [False, True])
 def test_batch_matches_single_requests(tmp_path, monkeypatch, capsys, stdin):
     requests = [

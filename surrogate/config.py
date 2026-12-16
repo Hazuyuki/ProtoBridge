@@ -267,6 +267,10 @@ class Scenario:
                     object.__setattr__(self, key, value)
                 if not math.isfinite(value):
                     raise ValueError(f"{key} must be finite")
+                # A whole Gbps rate must use the same half-ns rounding path
+                # whether supplied as a Python integer, a float or a CLI flag.
+                if type(value) is float and value.is_integer() and key.endswith("Gbps"):
+                    object.__setattr__(self, key, int(value))
             elif type(value) is not int:
                 if isinstance(value, bool) or not isinstance(value, Integral):
                     raise ValueError(f"{key} has invalid type or value {value!r}")
