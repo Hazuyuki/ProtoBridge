@@ -13,6 +13,8 @@ history follows below.
   writes and a single-run example for local GPU and PCIe collectives.
 - Added paired ns-3 validation by domain, transaction count checks and a
   separate calibration and holdout test for striped PCIe writes.
+- Included an offline replay of saved ns-3 timings. The same validation
+  tools can capture new reference runs.
 
 ## Documentation and examples
 

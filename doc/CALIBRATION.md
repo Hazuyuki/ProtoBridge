@@ -13,6 +13,7 @@ RDMA/IBGDA and PCIe defaults remain uncalibrated mechanism inputs.
 
 | Case | Reference | What the recorded comparison establishes |
 |---|---|---|
+| [Schedule model](#schedule-model-against-ns-3) | 17,024 matched ns-3 runs | Accuracy and cost across scale-up, scale-out, hierarchical, RDMA and PCIe schedules under lossless operation. |
 | H200 ring | H200 reference values and a committed ns-3 baseline | Workload-specific ring settings; credit and topology conventions matter. |
 | RoCE P2P | Embedded third-party ConnectX-7 perftest data | Raw-RDMA latency/bandwidth parameters for the recorded setup. |
 | Full-mesh | ns-3 sweep | A surrogate fit to packet simulation, without a hardware reference. |
@@ -25,6 +26,458 @@ RDMA/IBGDA and PCIe defaults remain uncalibrated mechanism inputs.
 Results below describe recorded experiments. Re-run their scripts to establish
 numbers for a new commit or configuration. A fit to simulation does not supply
 hardware timing for a different GPU, NIC, memory path or submission mode.
+
+## Schedule model against ns-3
+
+We compared the [Python schedule model](SURROGATE.md#schedule-quickstart)
+with ns-3 packet simulations using the same inputs. Hardware accuracy
+requires separate measurements. Link rates and launch times come from the input
+configuration. The main comparisons use no fitted corrections. The older
+theory presets and the optional striped-write interpolation have separate
+scopes.
+
+### Check the saved packet timings
+
+From the repository root on Python 3.10 or newer, run the following
+without an ns-3 build. The replay uses the standard library.
+
+```bash
+replay=examples/gpu-cluster/replay_surrogate.py
+python3 "$replay" --suite pcie-collective
+python3 "$replay" --csv /tmp/pb-replay.csv
+```
+
+The reference in `surrogate/calibration/schedule_ns3.json` stores the
+17,024 packet durations and their provenance. The replay regenerates
+the ordered input flags, checks their digest together with the bundled
+configuration files and measured durations, then predicts each latency.
+It exits with an error on changed inputs or a failed accuracy target.
+The predictor has no dependency on this reference. Run the live tests
+when the ns-3 implementation or its defaults change.
+
+### Reproduce the comparisons
+
+Use the repository root, Python 3.10+ and a release build with examples.
+The scripts use the standard library. All five validation suites used
+revision `9b6780bf1364` on Linux x86-64, GCC 11.4 and Python 3.10.12.
+The schedule was frozen at `20f7174f1721`. The subsequent change
+normalizes integer-valued DMA rates across JSON, CLI, profile and Python
+inputs so the same half-nanosecond tie is rounded consistently.
+We kept the input matrices fixed. Comparing the two revisions on the
+same 17,024 inputs changed 51 predictions, all from configuration files,
+by at most 60 ns. Repeating both pressure tests gave identical timings
+and transaction counts in all 2,400 cases. Revision `25e6b0f` extends this
+normalization to direct `pcie_transfer` memory arguments before the cache
+lookup. We replayed the packet reference with this change and verified
+every prediction against the live validation results.
+
+The batch CLI produced the same predicted nanoseconds for all 17,024
+operations. It processed 17,536 requests because each of the 512 PCIe
+chains has one read followed by one write.
+
+The supplementary fixed-size, size-extension, equal-payload, phase and
+striped tests were collected on `810c1437b94d`. They do not exercise
+the later changes to DMA scheduling on multi-host rings, SIMPLE slice
+lane reuse or dedicated full-mesh proxies.
+We verified each of their predictions on the validation revision.
+
+```bash
+./ns3 configure --enable-modules=gpu-cluster --enable-examples --enable-tests -d release
+./ns3 build gpu-cluster-sim custom-pcie-topology pcie-exchange pcie-collective
+validate=examples/gpu-cluster/validate_surrogate.py
+out=/tmp/pb-validation
+
+# Randomized domains. One packet process per point.
+python3 "$validate" --samples 32 --seed 683164 \
+  --exclude-seeds 926731 683118 683158 --chain-delays-ns 12 35 110 190 \
+  --jobs 1 --timeout 600 \
+  --output-dir "$out/main"
+python3 "$validate" --suite pcie-collective --samples 32 --seed 683164 \
+  --jobs 1 --timeout 600 --output-dir "$out/pcie-holdout"
+# Multi-host rings, detailed writes and three memory paths.
+python3 "$validate" --suite rdma-ring --samples 32 --seed 913269 \
+  --jobs 1 --timeout 900 --output-dir "$out/ring-holdout"
+# Independent access-link pressure sweep.
+python3 "$validate" --suite pcie-pressure --samples 1200 --seed 8645126 \
+  --jobs 4 --timeout 600 --output-dir "$out/pressure"
+# For each staged exchange, vary queue depth and the posted credit window.
+python3 "$validate" --suite staging-pressure --samples 240 --seed 417572 \
+  --jobs 8 --timeout 900 --output-dir "$out/staging"
+# Optionally save all five new packet suites in one new reference file.
+python3 examples/gpu-cluster/replay_surrogate.py --reference "$out/packet.json" \
+  --capture "$out/main" "$out/pcie-holdout" "$out/ring-holdout" \
+  "$out/pressure" "$out/staging"
+# Local GPU groups and PCIe on the same timeline.
+python3 "$validate" --suite pcie-collective --samples 20 --seed 691381 \
+  --jobs 4 --timeout 600 --output-dir "$out/integrated"
+# The same inputs using separate packet processes for each phase.
+python3 "$validate" --suite pcie-hierarchy --samples 20 --seed 691381 \
+  --jobs 3 --timeout 300 --output-dir "$out/components"
+# Seventeen sizes, including 7, 8 and 9 MiB.
+for suite in fixed fixed-collective fixed-pcie; do
+  python3 "$validate" --suite "$suite" --jobs 7 --timeout 3600 \
+    --output-dir "$out/$suite"
+done
+# Additional local and inter-host inputs, 32 B to 1 GiB.
+python3 "$validate" --suite fixed --jobs 2 --timeout 600 \
+  --sizes 32 64 96 128 224 256 352 512 992 1056 8160 8192 8224 131040 \
+  131072 131104 2097120 2097184 8388576 8388640 67108864 134217728 \
+  268435456 536870912 1073741824 --output-dir "$out/size-extension"
+# Separate interpolation test with 13 specific PCIe layouts.
+python3 examples/gpu-cluster/calibrate_striped_pcie.py --matrix \
+  --samples 16 --seed 78051 --jobs 2 --timeout 300 --output-dir "$out/striped"
+```
+
+For a quick check, use `--samples 1` on the standard suite. The standard
+suite has 365 strata, each contributing one case per sample. The file
+`points.csv` includes the input flags, predictions, packet
+durations, signed errors and wall times. `summary.json` includes seeds,
+revisions, binary digests and statistics. The harness makes predictions
+before launching ns-3. A timeout, incomplete simulation, packet loss,
+retransmission or a mismatched transaction count fails the comparison.
+Rows with a measured duration remain in the statistics even if another
+check fails.
+
+### Scoring and scope
+
+Each row contributes one absolute percentage error,
+`100 × |estimate − reference| / reference`. MAPE is its arithmetic mean.
+P95 is the value at one-based sorted position `ceil(0.95 × count)`.
+The acceptance limits for this experiment were **MAPE ≤ 5% and P95 ≤ 10%**
+for each primary domain and the aggregate, with zero invalid runs. These
+are engineering targets for the selected input distribution. Some
+individual configurations exceed 10%.
+
+The standard matrix spans 2–32 local ranks, 2–8 single-rank hosts, and
+4–128 ranks in mixed networks. Local fabrics include ring, switched
+and full mesh with 160–800 Gbit/s per link. Network cases include host,
+ToR, rail, full mesh, leaf-spine and a gateway ring. The test varies
+launch delay, channels, lane counts, switch timing, message sizes,
+protocol choices, transfer chunks, compute costs and per-phase paths.
+The 17 bundled lossless programs also exercise configuration parsing.
+PCIe tests cover Gen3–5 and mixed link widths. The native RDMA tests
+include nine operations and GPU-direct, host and staged payloads.
+
+| Schedule | Pairs | MAPE (%) | P95 (%) | Max (%) | >10% | Median speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Scale-up | 1,664 | 0.079 | 0.212 | 7.941 | 0 | 40.0× |
+| Scale-out | 1,728 | 0.004 | 0.017 | 0.435 | 0 | 30.2× |
+| Multi-host ring | 320 | 0.160 | 0.632 | 7.925 | 0 | 26.5× |
+| Hierarchical | 1,920 | 0.014 | 0.028 | 3.919 | 0 | 49.1× |
+| Hierarchical, 64 or 128 ranks | 640 | 0.027 | 0.063 | 3.711 | 0 | 411.5× |
+| RDMA, bandwidth | 864 | 0.184 | 1.141 | 7.570 | 0 | 23.2× |
+| RDMA, PCIe TLP | 864 | 0.384 | 1.771 | 13.191 | 4 | 15.3× |
+| Hierarchical RDMA | 1,920 | 1.652 | 7.014 | 23.874 | 39 | 38.3× |
+| Protocol profiles | 544 | 0.122 | 0.546 | 3.892 | 0 | 9.6× |
+| PCIe chains | 512 | 0.144 | 0.746 | 3.371 | 0 | 25.6× |
+| PCIe peer exchanges | 704 | 1.116 | 3.833 | 8.880 | 0 | 37.2× |
+| Standard matrix | 11,680 | 0.413 | 2.413 | 23.874 | 43 | 32.0× |
+| Local GPUs + PCIe | 1,024 | 0.714 | 2.609 | 15.686 | 2 | 26.9× |
+| Standard plus integrated PCIe | 12,704 | 0.437 | 2.443 | 23.874 | 45 | 31.8× |
+| Rings with detailed RDMA | 1,920 | 0.438 | 2.159 | 11.700 | 2 | 15.5× |
+| All single-worker pairs | 14,624 | 0.437 | 2.402 | 23.874 | 47 | 29.2× |
+
+The first 11 rows are the standard matrix. The integrated GPU + PCIe test
+adds 1,024 pairs. In these 12,704 pairs all 12 domains passed both limits.
+6,330 estimates matched to the nanosecond, 238 differed by more than 5% and
+45 by more than 10%. P99 was 6.869%. Weighting by packet-simulated latency
+gives 0.169% absolute error.
+
+With the detailed RDMA ring matrix and two pressure tests below, all 17,024
+packet runs completed. MAPE was 0.736%, P95 was 4.227% and P99 was 8.545%.
+The worst absolute percentage error was 23.874%. 97 pairs exceeded 10%. This
+aggregate depends on the mix of workloads. Repeating the five largest errors
+from each of the five suites reproduced both durations in every pair.
+
+We chose the first standard and integrated PCIe seed starting at 683161 that
+avoided duplicate inputs and the development data. The first PCIe chain
+interval contains only 8, 9, 10 and 11 bytes. Development runs at both 85
+and 230 ns already included all four sizes, so the new chain grid uses 12,
+35, 110 and 190 ns within the previous delay range. A direct comparison of
+the two generators on the same seed changed only the 512 chain delays and
+preserved all size intervals. In an earlier check of the generator, running
+the same two pressure sweeps before and after adding the delay option
+reproduced all 2,400 sets of inputs, transaction counts and durations. The
+standard run redrew 16 collisions with three earlier seeds generated on the
+new grid in the same strata. The checks use flags only, before running the
+simulator. All 17,024 inputs were distinct and had no exact matches in
+130,161 recorded development configurations, including when comparing flags
+without suite names. The same kinds of links, operations and schedules
+appear in both sets.
+
+A previous 17,024-pair run (`f4b6451`) helped identify a SIMPLE ring error
+on partially occupied lanes. We counted the entire run as development data
+and redrew all five suites. In 720 additional development cases for this
+issue, tracking lane availability and returning credits reduced P95 from
+14.47% to 0.49%. On a separate set of 720 slice checks after the change,
+MAPE fell from 2.142% to 0.168% and P95 from 14.225% to 0.603%. Maximum
+error was 8.97%. The checks used 2, 4, 8 and 16 ranks on direct rings, full
+meshes and switches with 1, 2, 3, 4 or 8 lanes. Both sets are outside the
+table.
+
+A second development run (`b62dbf5`) exposed a full-mesh AllToAll residual.
+On four hosts of four GPUs, 144,204,963 input bytes and four lanes, ten
+fragments per remote transfer leave lanes free at different times. Modelling
+the proxy's last busy interval changed 631.373 µs to 569.175 µs, matching
+ns-3. This proxy change alone affected one of the previous 17,024 pairs. On
+960 separate, previously unseen full-mesh cases with 2–8 hosts, 2–8 GPUs per
+host and 2–24 lanes, MAPE fell from 1.400% to 0.016% and P95 from 9.455% to
+0.058%. The maximum fell from 26.47% to 1.89%. These checks are separate
+from the final table, which uses new draws in all five suites.
+
+In the standard and integrated PCIe tests, 39 of the 45 errors over 10% were
+hierarchical RDMA. The largest relative error was -23.874% for
+`hierarchical-rdma`, with 366.706 µs predicted and 481.709 µs simulated.
+The workload is a 16-rank AllToAll with four GPUs per host, CPU
+submission and a PCIe Gen5 root complex. In this case each rank has
+2,296,704 bytes of input. Each of its 12 remote peers receives 143,544
+bytes, split into two 65,536-byte chunks and a 12,472-byte tail. All 576
+work queue entries completed. The last data was ready at 478.663 µs,
+and the last completion was observed 3.046 µs later. The model's final
+completion stage was 3.048 µs. Most of the shortfall is already present
+at data delivery.
+
+We varied one input at a time after scoring this point. These diagnostics
+are outside the validation matrix. Rates and launch costs remain unchanged
+in the examples below.
+
+| Change from the original configuration | ns-3 (µs) | Estimate (µs) | Signed error (%) |
+|---|---:|---:|---:|
+| Original staged path | 481.709 | 366.706 | −23.87 |
+| `rdmaStagingBufferBytes=143544` | 387.548 | 301.225 | −22.27 |
+| `rdmaStagingChunkBytes=16384` | 342.984 | 337.186 | −1.69 |
+| `rdmaStagingChunkBytes=8192` | 339.375 | 209.907 | −38.15 |
+| `pcieTopology=switch` | 487.865 | 471.161 | −3.42 |
+| `rdmaDataPath=gpudirect` | 203.547 | 203.663 | +0.06 |
+| `rdmaQueueDepth=1` | 431.759 | 745.910 | +72.76 |
+
+We also disabled switch marking with `--ecnThreshold=0` in the packet
+simulator. With default queue depth the duration changed from 481.709 to
+492.700 µs. At depth one it changed from 431.759 to 420.485 µs. This
+perturbation alone does not explain the 115.003 µs shortfall. The
+surrogate does not model explicit ECN feedback.
+
+A larger buffer can admit the tail alongside two full chunks. This
+changes packet latency while leaving considerable error in the estimated
+overlap. The discrepancy also depends on PCIe sharing and the staging
+path. A smaller chunk can either help or hurt accuracy. Use packet
+simulation when choosing staging resources or very small queue depths.
+For example, the depth-one estimate predicts the wrong direction for the
+latency change.
+
+To reproduce the original case and the depth-one stress case, use a
+Bash array of the simulated parameters and add one override at a time.
+
+```bash
+case_flags=(
+  --collective=alltoall --algorithm=hierarchical --dataSize=2296704
+  --numNodes=4 --gpusPerNode=4 --intraNodeAlgorithm=fullmesh
+  --intraNodeTopology=fullmesh --interNodeTopology=host --linksPerGpu=2
+  --numLanes=4 --latency=360 --bandwidth=400 --interNodeBandwidth=200
+  --interNodeLatency=950 --interNodeSpines=0 --switchCutThroughDelay=200
+  --bulkChunkSize=1048576 --switchVoqDepth=65536 --startupDelay=1
+  --startupLL=1 --startupLL128=1 --startupSIMPLE=1 --interNodeStartup=1
+  --rdmaSubmission=detailed --rdmaInitiator=cpu --rdmaDataPath=staged
+  --pcieModel=tlp --pcieGeneration=5 --pcieTopology=root
+)
+for depth in 128 1; do
+  python3 -m surrogate "${case_flags[@]}" --rdmaQueueDepth="$depth"
+  ./ns3 run gpu-cluster-sim --no-build -- "${case_flags[@]}" --rdmaQueueDepth="$depth"
+done
+```
+
+Across the 1,792 standard and integrated tests with an explicit
+`collective=alltoall`, MAPE was 0.832% and P95 was 5.052%. Of the
+21 errors over 10%, 19 were in hierarchical RDMA. The other two were
+integrated GPU and PCIe runs. Within the 480 hierarchical RDMA AllToAll
+cases, P95 reached 9.130%. Among the 480 ordinary hierarchical AllToAll
+cases, P95 was 0.042%.
+
+### Multi-host ring and detailed RDMA
+
+The additional 1,920 ring runs use 2–4 hosts with 2, 4 or 8 GPUs each. Each
+combination of five network layouts, two ring algorithms, two PCIe models
+and three memory paths contributes 32 cases. `ring` exercises AllReduce,
+ReduceScatter and AllGather. `ncclring` exercises AllReduce with rotating
+channels. Both CPU and GPU submission are present. Local and remote launches
+are set to 1 ns to expose transfer and synchronization costs.
+
+| RDMA payload | Pairs | MAPE (%) | P95 (%) | Max (%) | >10% |
+|---|---:|---:|---:|---:|---:|
+| GPUDirect | 640 | 0.326 | 1.785 | 7.364 | 0 |
+| Host memory | 640 | 0.448 | 2.162 | 10.891 | 1 |
+| Host staging | 640 | 0.540 | 2.559 | 11.700 | 1 |
+
+Both errors above 10% involved `ncclring`, a ToR switch and PCIe
+transactions. The largest was a staged four-channel AllReduce on three
+hosts of eight GPUs. The model predicted 107.373 µs versus 121.600 µs in
+ns-3. Changing only the channel count to one reduced the error to 0.21%.
+The second was a single-channel host-memory AllReduce on four hosts of four
+GPUs. Its 10.89% error fell to 0.14% when the PCIe topology changed from
+switch to root. These controls indicate sensitivity to overlapping DMA
+and shared paths. They do not establish a preferred hardware configuration.
+
+#### Sensitivity to PCIe port contention
+
+The following development comparisons use the same packet durations with the
+previous model (`810c143`) and with the DMA window scheduler (`f4b6451`). We
+used these workloads to develop the scheduler. They can overlap and are
+excluded from the independent validation metrics.
+
+| Development set | Pairs | Prior MAPE (%) | MAPE (%) | Prior P95 (%) | P95 (%) | Max (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| Multi-channel | 1,344 | 3.05 | 1.38 | 12.58 | 5.90 | 18.38 |
+| High contention | 144 | 24.03 | 4.73 | 37.76 | 16.56 | 25.39 |
+| Mixed topology | 560 | 5.67 | 2.10 | 23.19 | 6.83 | 23.98 |
+
+The high-contention sweep held two hosts with four GPUs each, four channels,
+a 51,146-byte shard and PCIe Gen4 x8 fixed. It varied MPS, MRRS, queue depth
+and tags. Its P95 still exceeds 10%. The mixed-topology sweep varied five
+layouts and used GPUDirect or host memory. For example, in a four-channel
+rail run with two hosts of eight GPUs, the shared root could hold up other
+destinations behind a full response port. Accounting for this reduced the
+shortfall from 21.55 µs to 2.44 µs against the packet time of 62.57 µs.
+
+Across a broader development collection (31,033 observations in 47 sweeps),
+6 sweeps exceeded 10% P95. Their largest outliers involved staging through a
+shared PCIe switch. Check near-saturation cases with ns-3, particularly for
+small queues, partial buffer reuse or many concurrent transfers.
+
+A separate development check of 120 large ring cases gave MAPE 0.509%, P95
+2.126% and maximum 9.644% against ns-3. The long-ring acceleration paths
+also matched full schedule evaluation on 2,580 inputs. That second check
+compares two ways to evaluate the same predictor. Neither check contributes
+pairs to the table.
+
+### Prediction cost
+
+The speedup column is the median of paired wall-time ratios. One worker
+evaluates the predictor in a loaded interpreter, including configuration and
+transaction counts, then starts a fresh ns-3 process and captures its
+output. Across 14,624 such pairs, the median predictor call took 707.1 µs
+and the median packet run took 24.31 ms. Sums were 64.78 s and 4,262.10 s,
+respectively (65.8×). The packet binary was faster in 13 cases, comprising
+12 integrated GPU and PCIe runs and one PCIe peer exchange.
+
+Process launch contributes to the ratio, especially for small messages. For
+96 fixed local, scale-out and hierarchical inputs at 256 KiB, 8 MiB and 32
+MiB we also measured both tools as fresh processes. Using the median of
+three calls per process and nine in-process calls per input, the median
+paired speedup was 0.13× for `python3 -m surrogate` and 35.1× when
+constructing a `Surrogate` and calling `estimate()` within Python. The CLI
+was faster on 0 of 96 inputs. With `--batch -`, one Python process handled
+all 96 inputs in 254.8 ms (median of five runs including startup, standard
+input and output). The sum of the per-input median packet process times was
+2236.5 ms (8.8×). Wall times depend on the machine and load. The two
+pressure tests ran in parallel workers and have no speedup claims.
+
+### Schedule boundaries and fixed links
+
+The fixed sweeps include AllReduce, ReduceScatter, AllGather and AllToAll.
+Each size uses two local full-mesh configurations (4 and 8 ranks), four ToR
+configurations (one GPU per host with 4, 8, 16 and 32 hosts), and two
+configurations with eight local GPUs per host (2 and 4 hosts). The latter
+use either RoCE, PCIe reads or PCIe writes between groups. Local GPU links
+use MCCL SIMPLE at 225 Gbit/s with 135 ns delay. The network uses 400
+Gbit/s. PCIe uses Gen5 x8 access and x16 switch links.
+
+For the 17 sizes from 1 KiB to 32 MiB, 544 network and local runs plus 272
+integrated GPU + PCIe runs gave MAPE 0.050%, P95 0.192% and maximum 2.868%.
+An additional 25 sizes on local and network links (800 runs) included 32 B,
+1 GiB and sizes on either side of common message boundaries. Their MAPE was
+0.003% and P95 was 0.016%. These sweeps use fixed links, so their error
+distribution can differ from the randomized matrices.
+
+An additional 240 AllToAll runs keep outgoing bytes per rank equal across 4,
+8, 16 and 32 ranks. For `R` ranks and `S` useful bytes excluding the
+self-copy, set `dataSize = S × R / (R − 1)`. We rounded 20 target sizes in
+KiB (3, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 6144, 7168, 8192,
+9216, 10240, 12288, 16384, 24576, 32768) to the nearest multiple of 3255
+bytes, the least common multiple of 3, 7, 15 and 31. Each size uses the 12
+fixed AllToAll configurations above. Latency MAPE was 0.129% and P95 was
+0.771%. For the effective rate `S / completion time` per rank, MAPE was
+0.129% and P95 was 0.765%.
+
+The driver reported a single wire protocol for 1,472 of the 1,664 local
+cases. The predicted data stages matched all 1,472 reports. An additional
+336 local cases checked the algorithm and protocol around per-rank LL and
+LL128 thresholds, the grouped AllToAll cutoff at 16 KiB per channel per
+peer, automatic NVLS selection, both MCCL dispatch settings and chunk
+boundaries. All selections agreed. The per-phase label on multi-host
+collectives does not expose one protocol for the entire operation.
+On the 336 boundary cases, latency MAPE was 0.072%, P95 was 0.143%
+and the largest error was 4.751%, on a tree workload.
+
+### GPU and PCIe phases
+
+The main GPU + PCIe reference uses `pcie-collective`, which keeps all local
+GPU groups and the PCIe fabric on one ns-3 timeline. It reports separate
+local and PCIe times. All groups meet at explicit barriers. Local elapsed
+time follows the slowest group.
+
+On the 1,024 integrated cases the local stage had 0.008% MAPE and 973 exact
+timings. Measuring the PCIe portion alone gave 1.371% MAPE and 4.386% P95.
+Its 5 errors above 10% warrant attention even where the full operation is
+close. To check cancellation between stages, we summed the absolute errors
+in ns for the two stages and divided by the reference total for each input.
+That average was 0.7147%, compared with 0.7135% MAPE for the full operation.
+
+As a sensitivity check, we ran 640 additional configurations both this way
+and as separate packet processes at each barrier. The estimates were
+identical across the two reference methods. Relative to the single-process
+reference, the phase sums differed by 0.012% on average and at most 2.406%
+(211 ns maximum absolute difference). All 50 nonzero differences were in the
+PCIe portion. Link state can persist across barriers. For the 272 fixed GPU
++ PCIe runs the largest relative difference between reference methods was
+0.064%. GPU packet counts after accounting for group replication and all
+measured PCIe transaction counts agreed. The phase sums do not contribute
+extra samples to the primary results.
+
+### PCIe pressure and host staging
+
+The two pressure suites deliberately concentrate on sources of large
+residuals. The first uses matching-ordinal reads with 2–5 PCIe switches,
+3–16 endpoints per switch, x2/x4/x8 access links and x16/x32 trunks.
+Head-of-line blocking can couple requests for distinct output ports. The
+second uses 240 staged RDMA workloads, each run with five combinations of
+switch queue depth and posted credits. The local launch and network startup
+overrides are 1 ns in that suite.
+
+| Pressure test | Pairs | MAPE (%) | P95 (%) | Max (%) | >10% |
+|---|---:|---:|---:|---:|---:|
+| Aligned PCIe reads | 1,200 | 2.041 | 7.524 | 16.988 | 29 |
+| Host staging | 1,200 | 3.071 | 8.263 | 17.711 | 21 |
+
+The largest read error came from 5 switches with 16 endpoints each and Gen4
+x2 access. The estimate was 11.806 µs versus 14.222 µs in ns-3. The largest
+staged error was +17.711% on 3 hosts of 4 GPUs, for alltoall over the
+leafspine topology. Partial overlap and staging-buffer reuse warrant a
+packet check. For the staged tests we compared the percentage change from
+depth 64 with 32 header credits, using each model's own baseline. Across the
+960 changes the mean absolute difference was 1.757 percentage points and P95
+was 6.741 points.
+
+### Optional interpolation for striped writes
+
+The separate ordered-write model uses seven ns-3 measurements per layout.
+Across 13 layouts, its 91 calibration points and 208 test points have
+disjoint tail sizes within each layout. Test MAPE was 0.337%, P95 1.323% and
+maximum 2.527%. These numbers cover new sizes on the **same** layouts. A
+different PCIe topology or ordering policy requires its own checks.
+
+### Completion and queues
+
+Predictions assume successful delivery. For example, the following
+configuration overloads the default 10,000-packet VOQ. The binary can
+exit successfully while reporting `status=incomplete`. It dropped 4,502
+packets and completed only 42 of 128 WQEs in this example. The watchdog
+time is invalid for latency scoring. With `--switchVoqDepth=65536`, all
+128 WQEs completed without loss in 883.006 µs. The estimate was 864.025 µs.
+This diagnostic is separate from the matrix.
+
+```bash
+./ns3 run "gpu-cluster-sim --numNodes=2 --gpusPerNode=8 --interNodeTopology=host --interNodeLatency=1000 --algorithm=hierarchical --rdmaDataPath=gpudirect --pcieModel=tlp --rdmaSubmission=detailed --collective=alltoall --dataSize=8388608" --no-build
+```
 
 ## H200 ring and baseline data
 

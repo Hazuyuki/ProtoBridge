@@ -92,6 +92,20 @@ are illustrative; the calibration guide records which other inputs are fitted.
 
 ## Schedule validation
 
+To check the predictor without building ns-3, replay the saved packet
+timings. A full replay covers the five validation suites. Use `--suite`
+for a single sweep or `--csv` for a new file of per-case results.
+
+```bash
+python3 examples/gpu-cluster/replay_surrogate.py --suite rdma-ring
+python3 examples/gpu-cluster/replay_surrogate.py --csv /tmp/pb-replay.csv
+```
+
+The replay checks a digest of the ordered inputs, protocol files and
+packet times. Rerun the packet tools below for new scenarios or changes
+to the simulator. The [calibration guide](../../doc/CALIBRATION.md#schedule-model-against-ns-3)
+explains how to make a new reference with `--capture`.
+
 The validation scripts use the Python standard library and discover
 **release** binaries. For other builds, specify the executable paths
 with `--sim`, `--chain` and `--mesh` as applicable. Use separate output

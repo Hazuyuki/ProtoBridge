@@ -112,6 +112,10 @@ The [surrogate guide](doc/SURROGATE.md) describes the simulator-style Python
 API, scale-up and scale-out paths, RDMA and PCIe estimates, validation tools
 and the original wire-rate and H200 models.
 
+Run `python3 examples/gpu-cluster/replay_surrogate.py` to compare fresh
+predictions to 17,024 saved ns-3 timings using the Python standard library.
+For a fresh packet run, follow the [validation instructions](doc/CALIBRATION.md#schedule-model-against-ns-3).
+
 ## Repository layout
 
 | Path | Purpose |
