@@ -76,6 +76,28 @@ print(prediction.as_dict())
   collective and transfer stencil forms are parsed. The validation matrix
   exercises the 17 bundled lossless programs.
 
+### Run several predictions in one process
+
+Use `python3 -m surrogate --batch cases.jsonl` for a file or `--batch -`
+for standard input. Each nonblank line is a JSON object with option names
+without `--`. Supply each configuration in full, including any overrides.
+Values are strings or numbers, except that `pcieHost` takes a JSON boolean.
+Modes can differ between lines. Output is one JSON result per request,
+in the same order. An invalid request stops processing with its input
+line number and exit code 2. Earlier results remain on standard output.
+
+```bash
+printf '%s\n' \
+  '{"numGpus":8,"collective":"allreduce","dataSize":1048576}' \
+  '{"numNodes":4,"gpusPerNode":8,"algorithm":"hierarchical","collective":"alltoall","dataSize":33554432}' \
+  '{"pcieTransfer":"read","dataSize":1024,"pcieLinkLanes":"16,8,16"}' \
+  | python3 -m surrogate --batch -
+```
+
+For repeated predictions in Python, construct the model once and call
+`model.estimate(size)`. Starting a new Python process for each point can
+cost more than a short packet simulation.
+
 ## Schedule coverage
 
 | Path | Supported examples and modeled constraints |

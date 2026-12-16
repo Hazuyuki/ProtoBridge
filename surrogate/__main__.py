@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import sys
+from contextlib import nullcontext
 from dataclasses import asdict, fields
 from pathlib import Path
 
@@ -12,12 +14,16 @@ from .pcie import pcie_exchange, pcie_transfer
 from .striped import StripedWrites
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(
         description="Estimate lossless ProtoBridge latency in ns and microseconds.",
         allow_abbrev=False,
-        usage="python -m surrogate [--collective=...] [--algorithm=...] [--dataSize=bytes] ...",
+        prog="python -m surrogate",
+        usage="%(prog)s [--collective=...] [--algorithm=...] [--dataSize=bytes] ...",
         epilog="See doc/SURROGATE.md for units, assumptions and supported configurations.",
+    )
+    parser.add_argument(
+        "--batch", metavar="FILE", help="Read one JSON object per line, or - for standard input"
     )
     parser.add_argument("--protocolConfig", help="ProtoBridge .cfg with stack profile")
     mode = parser.add_mutually_exclusive_group()
@@ -54,7 +60,10 @@ def main(argv=None):
             default=argparse.SUPPRESS,
             help=f"Default {field.default!r}",
         )
-    args = vars(parser.parse_args(argv))
+    return parser
+
+
+def _estimate(parser, args):
     profile = args.pop("protocolConfig")
     curve = args.pop("pcieStriped")
     operation = args.pop("pcieTransfer")
@@ -141,7 +150,51 @@ def main(argv=None):
             result = Surrogate(protocolConfig=profile, **args).estimate().as_dict()
     except (TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
-    print(json.dumps(result, indent=2, allow_nan=False))
+    return result
+
+
+def _arguments(request):
+    """Use the single-request parser for types, options and mutually exclusive modes."""
+    if not isinstance(request, dict):
+        raise ValueError("Expected one JSON object per line")
+    for name, value in request.items():
+        if not name.isidentifier() or name in ("batch", "help"):
+            raise ValueError(f"Invalid batch option {name!r}")
+        if name == "pcieHost":
+            if not isinstance(value, bool):
+                raise ValueError("pcieHost requires a JSON boolean")
+            if value:
+                yield "--pcieHost"
+        elif type(value) in (str, int, float):
+            yield f"--{name}={value}"
+        else:
+            raise ValueError(f"Expected a number or string for {name}")
+
+
+def main(argv=None):
+    parser = _parser()
+    args = vars(parser.parse_args(argv))
+    batch = args.pop("batch")
+    if batch is None:
+        print(json.dumps(_estimate(parser, args), indent=2, allow_nan=False))
+        return
+
+    if dict(args, batch=None) != vars(parser.parse_args([])):
+        parser.error("Supply all prediction options inside each batch request")
+    prog = parser.prog
+    try:
+        stream = nullcontext(sys.stdin) if batch == "-" else open(batch, encoding="utf-8")
+        with stream as source:
+            for lineno, line in enumerate(source, 1):
+                if not line.strip():
+                    continue
+                parser.prog = f"{prog} ({batch}, line {lineno})"
+                options = vars(parser.parse_args(list(_arguments(json.loads(line)))))
+                options.pop("batch")
+                response = _estimate(parser, options)
+                print(json.dumps(response, allow_nan=False), flush=True)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 
 import json
 from dataclasses import FrozenInstanceError, replace
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -742,6 +743,62 @@ def test_cli(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--pcieHost"])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("stdin", [False, True])
+def test_batch_matches_single_requests(tmp_path, monkeypatch, capsys, stdin):
+    requests = [
+        {},
+        dict(HIER, dataSize=1 << 20, collective="alltoall"),
+        dict(RDMA, rdmaOperation="read", dataSize=32768),
+        dict(pcieTransfer="write", pcieHost=True, dataSize=1024),
+        dict(pcieExchange="read", numNodes=2, gpusPerNode=4, dataSize=300),
+        dict(pcieHierarchy="write", numNodes=4, gpusPerNode=4, dataSize=8192),
+    ]
+    expected = []
+    for row in requests:
+        main([f"--{k}" if v is True else f"--{k}={v}" for k, v in row.items()])
+        expected.append(json.loads(capsys.readouterr().out))
+    data = "\n\n".join(map(json.dumps, requests))
+    if stdin:
+        monkeypatch.setattr("sys.stdin", StringIO(data))
+        main(["--batch", "-"])
+    else:
+        source = tmp_path / "cases.jsonl"
+        source.write_text(data)
+        main([f"--batch={source}"])
+    assert [json.loads(s) for s in capsys.readouterr().out.splitlines()] == expected
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "not JSON",
+        '["options"]',
+        '{"batch":"-"}',
+        '{"help":"x"}',
+        '{"pcieHost":"false"}',
+        '{"dataSize":null}',
+        '{"dataSize":-1}',
+        '{"dataSiz":123}',
+        '{"pcieTransfer":"read","pcieExchange":"read"}',
+    ],
+)
+def test_batch_reports_line_and_stops_at_bad_row(entry, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", StringIO("{}\n\n" + entry + "\n{}\n"))
+    with pytest.raises(SystemExit) as error:
+        main(["--batch", "-"])
+    assert error.value.code == 2
+    result = capsys.readouterr()
+    assert "line 3" in result.err
+    assert len(result.out.splitlines()) == 1
+    assert json.loads(result.out)["total_ns"] == Surrogate().estimate().total_ns
+
+
+def test_batch_rejects_shared_options():
+    with pytest.raises(SystemExit) as error:
+        main(["--batch", "-", "--numGpus=4"])
+    assert error.value.code == 2
 
 
 def test_striped_curve_preserves_barriers_and_excludes_flags_from_payload(tmp_path, capsys):
